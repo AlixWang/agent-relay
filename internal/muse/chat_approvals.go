@@ -111,6 +111,11 @@ type chatApprovalRecord struct {
 	denyPresent   bool
 	grantOK       bool
 	denyOK        bool
+	// unusable marks an entry that cannot be a card (malformed JSON, missing
+	// or rejected approval_id). It is retained only so the session counter can
+	// treat it as a possible second pending approval; it is never displayed
+	// and never decisible.
+	unusable bool
 }
 
 // approvalScopeKeyNames is the metadata-key list used when an upstream record
@@ -126,8 +131,11 @@ var approvalScopeKeyNames = []string{
 
 // parseChatApprovals accepts both the wrapped {ok,result:{...}} and bare
 // envelope shapes, and both pending list names. It never returns an error for
-// one malformed item: that item is skipped and the rest of the list remains
-// available. Missing fields degrade the card to read-only in buildApprovalViews.
+// one malformed item: the rest of the list remains available. An item that
+// cannot be decoded into a safe card is retained as a non-displayable blocker
+// so a second pending approval whose session cannot be excluded still prevents
+// session-level binding. Missing fields on a decodable record degrade the card
+// to read-only in buildApprovalViews.
 func parseChatApprovals(raw []byte) ([]chatApprovalRecord, error) {
 	payload, _, err := unwrapMuseResultEnvelope(raw)
 	if err != nil {
@@ -139,6 +147,7 @@ func parseChatApprovals(raw []byte) ([]chatApprovalRecord, error) {
 	}
 	merged := map[string]*chatApprovalRecord{}
 	order := make([]string, 0, 4)
+	blocked := make([]chatApprovalRecord, 0, 1)
 	// Compact summaries first (they carry display/scope/options), then full
 	// records fill any missing fields (method/eligibility/host/scheme/port).
 	for _, key := range []string{"pending_approvals", "pending"} {
@@ -152,7 +161,14 @@ func parseChatApprovals(raw []byte) ([]chatApprovalRecord, error) {
 		}
 		for _, item := range list {
 			rec, rerr := decodeChatApproval(item)
-			if rerr != nil || rec == nil || rec.view.ApprovalID == "" {
+			if rerr != nil || rec == nil {
+				// Nothing about this entry is trustworthy, including its
+				// session. Keep an opaque blocker: it can only make the
+				// session gate stricter, never open a card.
+				rec = &chatApprovalRecord{unusable: true, offered: map[string]bool{}}
+			}
+			if rec.unusable || rec.view.ApprovalID == "" {
+				blocked = append(blocked, *rec)
 				continue
 			}
 			id := rec.view.ApprovalID
@@ -164,13 +180,16 @@ func parseChatApprovals(raw []byte) ([]chatApprovalRecord, error) {
 			order = append(order, id)
 		}
 	}
-	out := make([]chatApprovalRecord, 0, len(order))
+	out := make([]chatApprovalRecord, 0, len(order)+len(blocked))
 	for _, id := range order {
 		out = append(out, *merged[id])
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		return out[i].view.ApprovalID < out[j].view.ApprovalID
 	})
+	// Blockers carry no approval_id and sort independently; append them after
+	// the real cards. buildApprovalViews drops them before projection.
+	out = append(out, blocked...)
 	return out, nil
 }
 
@@ -182,12 +201,6 @@ func decodeChatApproval(raw json.RawMessage) (*chatApprovalRecord, error) {
 	if len(m) == 0 {
 		return nil, nil
 	}
-	id := approvalString(m["approval_id"])
-	if id == "" || !chatApprovalIDPattern.MatchString(id) {
-		// Treat an out-of-shape id as an unusable record rather than carrying
-		// arbitrary upstream text into the card's approval_id field.
-		return nil, nil
-	}
 	status := strings.ToLower(approvalString(m["status"]))
 	state := status
 	if state == "" {
@@ -195,13 +208,23 @@ func decodeChatApproval(raw json.RawMessage) (*chatApprovalRecord, error) {
 	}
 	rec := &chatApprovalRecord{
 		view: ChatApprovalView{
-			ApprovalID: id,
-			Status:     status,
-			State:      state,
-			ScopeKeys:  []string{},
+			Status:    status,
+			State:     state,
+			ScopeKeys: []string{},
 		},
 		offered: map[string]bool{},
 	}
+	id := approvalString(m["approval_id"])
+	if id == "" || !chatApprovalIDPattern.MatchString(id) {
+		// Treat an out-of-shape id as unusable rather than carrying arbitrary
+		// upstream text into the card's approval_id field. Status and scope are
+		// still parsed so approvalPendingInSession can exclude an entry that
+		// positively belongs to another session.
+		rec.unusable = true
+		rec.scope = approvalScopeFrom(m)
+		return rec, nil
+	}
+	rec.view.ApprovalID = id
 	rec.view.Method = sanitizeApprovalMethod(approvalString(m["method"]))
 	// Free-text display/display_name from upstream is deliberately dropped.
 	// It is operator-facing text we cannot verify, and method + network origin
@@ -459,7 +482,13 @@ func approvalInt64(raw any) int64 {
 		}
 		return n
 	case string:
-		n, _ := strconv.ParseInt(strings.TrimSpace(t), 10, 64)
+		n, err := strconv.ParseInt(strings.TrimSpace(t), 10, 64)
+		if err != nil {
+			// Invalid or out-of-range text is unknown, not a usable
+			// timestamp. ParseInt returns MaxInt64 together with an overflow
+			// error, which must not pass the round-window gate.
+			return 0
+		}
 		return n
 	}
 	return 0
@@ -544,7 +573,7 @@ type chatApprovalBinding struct {
 	toolIDs          map[string]bool
 	ambiguous        bool
 	pendingInSession int   // pending-or-unknown approvals attributable to sid
-	roundStartMS     int64 // job.SentAt in ms; 0 means unknown (fail closed)
+	roundStartMS     int64 // send instant in ms; 0 means unknown (fail closed)
 }
 
 // associateChatApproval is the round-level association core. It is kept for
@@ -628,10 +657,12 @@ func bindApprovalScope(rec *chatApprovalRecord, b chatApprovalBinding) (string, 
 
 // approvalRequestedInRound is the round-window gate for Option C. Both bounds
 // must be known, otherwise the card stays read-only: an older upstream without
-// requested_at_ms, or a job whose SentAt was never recorded, is not guessed at.
-// Only the lower bound is enforced. A pending approval cannot have been
-// requested in the future; an upper bound would add clock-skew false negatives
-// without adding safety.
+// requested_at_ms, or a job whose send instant was never recorded, is not
+// guessed at. When only whole-second send time is available, roundStartMS is
+// the start of the next second, so same-second ordering stays unknown. Only
+// the lower bound is enforced. A pending approval cannot have been requested
+// in the future; an upper bound would add clock-skew false negatives without
+// adding safety.
 func approvalRequestedInRound(rec *chatApprovalRecord, roundStartMS int64) bool {
 	if rec == nil {
 		return false
@@ -649,9 +680,10 @@ func approvalBindingActionable(assoc, reason string) bool {
 
 // approvalPendingInSession counts the approvals that may belong to sid. It is
 // deliberately conservative: a record whose status is absent is counted
-// because it may still be pending, and a record with neither session id is
-// counted because it cannot be excluded. A record that names another session
-// is not counted; it cannot be this card's approval.
+// because it may still be pending, an undecodable entry is counted because its
+// session cannot be excluded, and a record with neither session id is counted
+// for the same reason. A record is excluded only when its scope positively
+// names another session (see approvalScopeMayBeSession).
 //
 // Residual TOCTOU: the count comes from the list fetched immediately before
 // the view build or decision. A second approval appearing after that fetch is
@@ -670,17 +702,32 @@ func approvalPendingInSession(records []chatApprovalRecord, sid string) int {
 		default:
 			continue
 		}
-		sc := rec.scope
-		if sc.sessionScopeID == "" && sc.threadID == "" {
-			n++
+		if !approvalScopeMayBeSession(rec.scope, sid) {
 			continue
 		}
-		if (sc.sessionScopeID != "" && sc.sessionScopeID == sid) ||
-			(sc.threadID != "" && sc.threadID == sid) {
-			n++
-		}
+		n++
 	}
 	return n
+}
+
+// approvalScopeMayBeSession reports whether a record's scope can still belong
+// to sid. A nonmatching session_scope_id alone does not prove another session:
+// production records put the assistant execution message id in that field and
+// the real session id in thread_id. Only a present, nonmatching thread_id
+// (with session_scope_id also nonmatching) positively identifies a different
+// session; everything else is unresolved and blocks session-level binding.
+func approvalScopeMayBeSession(sc chatApprovalScope, sid string) bool {
+	if sid == "" {
+		return false
+	}
+	if sc.sessionScopeID == sid || sc.threadID == sid {
+		return true
+	}
+	// With no thread_id, a mismatching session_scope_id is either an
+	// execution-message id (production shape) or a field whose meaning is
+	// unresolved. Neither is proof that the approval belongs to another
+	// session.
+	return sc.threadID == ""
 }
 
 // approvalExpiredAt applies the upstream-supplied absolute expiry. A missing
@@ -703,6 +750,12 @@ func buildApprovalViews(records []chatApprovalRecord, job *ChatJob, now time.Tim
 	binding.pendingInSession = approvalPendingInSession(records, binding.sid)
 	for i := range records {
 		rec := &records[i]
+		// Undecodable/idless entries are count-only blockers: they must never
+		// become a card because their approval_id (and therefore any decision
+		// target) is not trustworthy.
+		if rec.unusable || rec.view.ApprovalID == "" {
+			continue
+		}
 		if rec.view.Status != "" && rec.view.Status != chatApprovalStatePending {
 			continue
 		}
@@ -1929,11 +1982,17 @@ func (j *ChatJob) approvalRoundSnapshotLocked() (map[string]bool, map[string]boo
 
 // roundStartMSLocked returns this round's start in Unix milliseconds, or 0
 // when SentAt was never recorded. 0 is fail-closed: Option C does not apply.
+// When only whole-second SentAt is available, the start is rounded up to the
+// next second because an approval requested earlier in the send second cannot
+// be proven to belong to this round.
 func (j *ChatJob) roundStartMSLocked() int64 {
 	if j.SentAt <= 0 {
 		return 0
 	}
-	return j.SentAt * 1000
+	if j.sentAtMS > 0 {
+		return j.sentAtMS
+	}
+	return (j.SentAt + 1) * 1000
 }
 
 // approvalBinding captures the session/round context used to bind approvals.

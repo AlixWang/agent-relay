@@ -157,6 +157,10 @@ type ChatJob struct {
 	Baseline int64
 	UserSeq  int64
 	SentAt   int64
+	// sentAtMS is the send instant at millisecond precision for the Option C
+	// round-window gate. SentAt stays second-resolution for views/audit. 0
+	// means only the whole second is known, so same-second ordering is unknown.
+	sentAtMS int64
 	Confirm  int64
 	Deadline int64
 	Reply    *ChatReply
@@ -803,7 +807,7 @@ func (s *Service) driveChat(ctx context.Context, job *ChatJob) chatOutcome {
 	if job.cancelRequested() {
 		return cancelledOutcome(job)
 	}
-	job.setSentAt(s.now().Unix())
+	job.setSentAt(s.now())
 	sendRes, serr := sess.Send(ctx, job.SessionID, job.Text, job.NodeID)
 	if job.cancelRequested() {
 		return cancelledOutcome(job)
@@ -1567,9 +1571,10 @@ func (j *ChatJob) setBaseline(seq int64) {
 	j.mu.Unlock()
 }
 
-func (j *ChatJob) setSentAt(sec int64) {
+func (j *ChatJob) setSentAt(now time.Time) {
 	j.mu.Lock()
-	j.SentAt = sec
+	j.SentAt = now.Unix()
+	j.sentAtMS = now.UnixMilli()
 	j.mu.Unlock()
 }
 

@@ -35,7 +35,7 @@ func approvalRecord(id string) map[string]any {
 		"turn_grant_eligible":   true,
 		"turn_deny_eligible":    true,
 		"request_expires_at_ms": float64(1_900_000_100_000),
-		"requested_at_ms":       float64(1_900_000_010_000),
+		"requested_at_ms":       float64(1_899_999_990_000),
 		"scope": map[string]any{
 			"session_scope_id": "sid_main",
 			"thread_id":        "sid_main",
@@ -72,6 +72,7 @@ func testApprovalJob() *ChatJob {
 		ID: "mc_test", SessionID: "", resolvedSID: "sid_main",
 		UserSeq: 11, Baseline: 10, userMessageID: "user-11",
 		SentAt:           1_899_999_980,
+		sentAtMS:         1_899_999_980_000,
 		roundToolCallIDs: map[string]bool{"tool-1": true},
 		Status:           ChatStatusWaiting,
 	}
@@ -263,7 +264,7 @@ func TestChatApprovalMergeRequestedAtMS(t *testing.T) {
 	full := map[string]any{
 		"approval_id":     "ap_merge",
 		"status":          "pending",
-		"requested_at_ms": float64(1_900_000_010_000),
+		"requested_at_ms": float64(1_899_999_990_000),
 	}
 	body, _ := json.Marshal(map[string]any{"ok": true, "result": map[string]any{
 		"pending": []any{full}, "pending_approvals": []any{compact},
@@ -272,7 +273,7 @@ func TestChatApprovalMergeRequestedAtMS(t *testing.T) {
 	if err != nil || len(records) != 1 {
 		t.Fatalf("parse: %+v %v", records, err)
 	}
-	if records[0].requestedAtMS != 1_900_000_010_000 {
+	if records[0].requestedAtMS != 1_899_999_990_000 {
 		t.Fatalf("requested_at_ms not merged from the full record: %d", records[0].requestedAtMS)
 	}
 	views := buildApprovalViews(records, testApprovalJob(), testApprovalNow())
@@ -297,7 +298,8 @@ func TestChatApprovalSessionLevelBinding(t *testing.T) {
 	)
 	job := &ChatJob{
 		ID: "mc_live_regression", resolvedSID: sid,
-		UserSeq: 16294, Baseline: 16293, SentAt: 1_899_999_980, Status: ChatStatusWaiting,
+		UserSeq: 16294, Baseline: 16293, SentAt: 1_899_999_980, sentAtMS: 1_899_999_980_000,
+		Status: ChatStatusWaiting,
 	}
 	job.noteRoundEvents([]chatEvent{chatUserEvent(16294, "curl -X POST https://httpbin.org/post")})
 	messageIDs, toolIDs, ambiguous := job.approvalRoundSnapshot()
@@ -372,6 +374,18 @@ func TestChatApprovalSessionLevelFailClosed(t *testing.T) {
 		}
 		return r
 	}
+	partialScopeRec := func(id string) map[string]any {
+		r := approvalRecord(id)
+		// Production-shaped second pending: session_scope_id holds the
+		// assistant execution message id and thread_id is absent, so neither
+		// field says "other session". Ownership is unresolved and must block.
+		r["scope"] = map[string]any{
+			"session_scope_id": "assistant-execution-other",
+			"message_id":       "assistant-other",
+			"tool_call_id":     "tool-other",
+		}
+		return r
+	}
 	noScopeRec := func(id string) map[string]any {
 		r := approvalRecord(id)
 		r["scope"] = map[string]any{}
@@ -405,10 +419,13 @@ func TestChatApprovalSessionLevelFailClosed(t *testing.T) {
 		}()}, nil, "session", "message_mismatch", false},
 		{"round start unknown", []map[string]any{liveRec("ap_live")}, func(j *ChatJob) {
 			j.SentAt = 0
+			j.sentAtMS = 0
 		}, "session", "message_mismatch", false},
 		{"two pending in session", []map[string]any{liveRec("ap_live"), liveRec("ap_second")}, nil,
 			"session", "message_mismatch", false},
 		{"unattributable pending blocks", []map[string]any{liveRec("ap_live"), noScopeRec("ap_no_scope")}, nil,
+			"session", "message_mismatch", false},
+		{"partial scope cannot be excluded", []map[string]any{liveRec("ap_live"), partialScopeRec("ap_partial")}, nil,
 			"session", "message_mismatch", false},
 		{"other session does not block", []map[string]any{liveRec("ap_live"), otherSessionRec("ap_other")}, nil,
 			"session", chatApprovalReasonSessionSinglePending, true},
@@ -427,7 +444,8 @@ func TestChatApprovalSessionLevelFailClosed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			job := &ChatJob{
 				ID: "mc_failclosed", resolvedSID: sid,
-				UserSeq: 11, Baseline: 10, SentAt: 1_899_999_980, Status: ChatStatusWaiting,
+				UserSeq: 11, Baseline: 10, SentAt: 1_899_999_980, sentAtMS: 1_899_999_980_000,
+				Status: ChatStatusWaiting,
 			}
 			if tc.mutate != nil {
 				tc.mutate(job)
@@ -444,6 +462,192 @@ func TestChatApprovalSessionLevelFailClosed(t *testing.T) {
 			if v.Association != tc.wantAssoc || v.AssociationReason != tc.wantReason || v.Actionable != tc.wantActionable {
 				t.Fatalf("got %q/%q actionable=%v, want %q/%q actionable=%v: %+v",
 					v.Association, v.AssociationReason, v.Actionable, tc.wantAssoc, tc.wantReason, tc.wantActionable, v)
+			}
+		})
+	}
+}
+
+// TestChatApprovalRoundStartMillisecondPrecision pins the Option C round-window
+// boundary: SentAt is second-resolution, so two events in the same second can
+// only be ordered when the send instant itself is captured in milliseconds.
+// Without it, the whole send second is treated as unknown and fails closed.
+func TestChatApprovalRoundStartMillisecondPrecision(t *testing.T) {
+	const sid = "sid_main"
+	liveRec := func(requestedAtMS int64) map[string]any {
+		r := approvalRecord("ap_live")
+		r["scope"] = map[string]any{
+			"session_scope_id": "assistant-execution",
+			"thread_id":        sid,
+			"message_id":       "assistant-execution",
+			"tool_call_id":     "tool-blocked",
+		}
+		r["requested_at_ms"] = float64(requestedAtMS)
+		return r
+	}
+	tests := []struct {
+		name           string
+		sentAtSec      int64
+		sentAtMS       int64
+		requestedAtMS  int64
+		wantActionable bool
+	}{
+		{"after send instant in same second", 1_899_999_980, 1_899_999_980_900, 1_899_999_980_901, true},
+		{"before send instant in same second", 1_899_999_980, 1_899_999_980_900, 1_899_999_980_100, false},
+		{"exactly at send instant", 1_899_999_980, 1_899_999_980_900, 1_899_999_980_900, true},
+		{"seconds-only same second is unknown", 1_899_999_980, 0, 1_899_999_980_500, false},
+		{"seconds-only next second is in round", 1_899_999_980, 0, 1_899_999_981_000, true},
+		{"before send second", 1_899_999_980, 0, 1_899_999_979_999, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			job := &ChatJob{
+				ID: "mc_round_ms", resolvedSID: sid,
+				UserSeq: 11, Baseline: 10, SentAt: tc.sentAtSec, sentAtMS: tc.sentAtMS,
+				Status: ChatStatusWaiting,
+			}
+			records, err := parseChatApprovals(approvalsBody(liveRec(tc.requestedAtMS)))
+			if err != nil || len(records) != 1 {
+				t.Fatalf("parse: %+v %v", records, err)
+			}
+			views := buildApprovalViews(records, job, testApprovalNow())
+			if len(views) != 1 {
+				t.Fatalf("views: %+v", views)
+			}
+			v := views[0]
+			if v.Actionable != tc.wantActionable {
+				t.Fatalf("actionable=%v, want %v: %+v", v.Actionable, tc.wantActionable, v)
+			}
+			wantReason := "message_mismatch"
+			if tc.wantActionable {
+				wantReason = chatApprovalReasonSessionSinglePending
+			}
+			if v.Association != "session" || v.AssociationReason != wantReason {
+				t.Fatalf("association=%q/%q, want session/%q", v.Association, v.AssociationReason, wantReason)
+			}
+		})
+	}
+
+	// Production records the send instant at millisecond precision, not just
+	// the whole second used by the console-facing SentAt field.
+	job := &ChatJob{}
+	job.setSentAt(time.Unix(1_899_999_980, 900_000_000))
+	job.mu.Lock()
+	got := job.roundStartMSLocked()
+	job.mu.Unlock()
+	if got != 1_899_999_980_900 {
+		t.Fatalf("round start = %d, want 1899999980900", got)
+	}
+}
+
+// TestChatApprovalRequestedAtOverflowFailsClosed is the Codex M2 regression:
+// approvalInt64 must not accept the MaxInt64 value that strconv.ParseInt
+// returns alongside an overflow error. Invalid text is unknown, so the session
+// gate stays read-only; ordinary epoch-ms strings still parse.
+func TestChatApprovalRequestedAtOverflowFailsClosed(t *testing.T) {
+	const sid = "sid_main"
+	base := func() map[string]any {
+		r := approvalRecord("ap_overflow")
+		r["scope"] = map[string]any{
+			"session_scope_id": "assistant-execution",
+			"thread_id":        sid,
+			"message_id":       "assistant-execution",
+			"tool_call_id":     "tool-blocked",
+		}
+		return r
+	}
+
+	overflow := base()
+	overflow["requested_at_ms"] = "9223372036854775808" // MaxInt64 + 1
+	records, err := parseChatApprovals(approvalsBody(overflow))
+	if err != nil || len(records) != 1 {
+		t.Fatalf("parse overflow: %+v %v", records, err)
+	}
+	if records[0].requestedAtMS != 0 {
+		t.Fatalf("overflowing timestamp became %d, want unknown (0)", records[0].requestedAtMS)
+	}
+	views := buildApprovalViews(records, testApprovalJob(), testApprovalNow())
+	if len(views) != 1 || views[0].Actionable || views[0].AssociationReason != "message_mismatch" {
+		t.Fatalf("overflowing timestamp must stay read-only: %+v", views)
+	}
+
+	ordinary := base()
+	ordinary["requested_at_ms"] = "1899999990000"
+	records, err = parseChatApprovals(approvalsBody(ordinary))
+	if err != nil || len(records) != 1 {
+		t.Fatalf("parse ordinary: %+v %v", records, err)
+	}
+	if records[0].requestedAtMS != 1_899_999_990_000 {
+		t.Fatalf("ordinary epoch-ms string parsed as %d", records[0].requestedAtMS)
+	}
+	views = buildApprovalViews(records, testApprovalJob(), testApprovalNow())
+	if len(views) != 1 || !views[0].Actionable || views[0].AssociationReason != chatApprovalReasonSessionSinglePending {
+		t.Fatalf("ordinary epoch-ms string must still pass the gate: %+v", views)
+	}
+}
+
+// TestChatApprovalSkippedEntryBlocksSessionBinding is the Codex H1 regression:
+// an entry without a usable approval_id may still be a second pending approval
+// in this session. It must never render, but it must make the surviving card
+// read-only, and a decision must stop before any upstream POST.
+func TestChatApprovalSkippedEntryBlocksSessionBinding(t *testing.T) {
+	live := func() map[string]any { return approvalRecord("ap_live") }
+	noID := func() map[string]any {
+		r := approvalRecord("ap_dropped")
+		delete(r, "approval_id")
+		return r
+	}
+	badID := func() map[string]any {
+		r := approvalRecord("ap_dropped")
+		r["approval_id"] = "bad/id"
+		return r
+	}
+	rawBody := func() []byte {
+		valid, _ := json.Marshal(approvalRecord("ap_live"))
+		return []byte(fmt.Sprintf(
+			`{"ok":true,"result":{"pending":[%s,"not-an-object"],"pending_approvals":[],"recent":[]}}`,
+			valid))
+	}
+	cases := []struct {
+		name string
+		body []byte
+	}{
+		{"missing approval id", approvalsBody(live(), noID())},
+		{"rejected approval id", approvalsBody(live(), badID())},
+		{"undecodable entry", rawBody()},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			records, err := parseChatApprovals(tc.body)
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			views := buildApprovalViews(records, testApprovalJob(), testApprovalNow())
+			if len(views) != 1 || views[0].ApprovalID != "ap_live" {
+				t.Fatalf("skipped entry must stay out of the UI: %+v", views)
+			}
+			if views[0].Actionable || views[0].Association != "session" || views[0].AssociationReason != "message_mismatch" {
+				t.Fatalf("surviving card must be read-only: %+v", views[0])
+			}
+
+			env := newChatTestEnv(t)
+			env.enableApprovalAccess(t)
+			sess := &fakeChatSession{resolvedSID: "sid_main"}
+			sess.serviceFn = func(_ int, verb, path string, _ []byte) (*appResponse, error) {
+				if verb == http.MethodGet && path == "/approvals" {
+					return &appResponse{Status: 200, Body: tc.body, EndBody: true}, nil
+				}
+				return &appResponse{Status: 200, Body: []byte(`{}`), EndBody: true}, nil
+			}
+			job := testApprovalJobFor(env, "mc_skipped_block", ChatStatusWaiting, sess)
+			installApprovalJob(env, job)
+
+			_, derr := env.svc.DecideApproval(context.Background(), job.ID, "ap_live", "deny")
+			ce := approvalAdmission(t, derr)
+			if ce.Status != 403 || ce.Code != "approval_unassociated" {
+				t.Fatalf("decision got %+v, want 403 approval_unassociated", ce)
+			}
+			if n := fakePostCalls(sess); n != 0 {
+				t.Fatalf("upstream decide was called %d time(s) for a blocked card", n)
 			}
 		})
 	}
@@ -586,7 +790,11 @@ func startApprovalRig(t *testing.T, env *chatTestEnv, decideStatus int, blockDec
 	}
 	sess.serviceFn = func(_ int, verb, path string, _ []byte) (*appResponse, error) {
 		if verb == http.MethodGet && path == "/approvals" {
-			return &appResponse{Status: 200, Body: approvalsBody(approvalRecord("ap_1")), EndBody: true}, nil
+			// This rig sends through StartChat at the fixed test clock, so the
+			// request instant must be at/after that send instant, not before it.
+			rec := approvalRecord("ap_1")
+			rec["requested_at_ms"] = float64(testApprovalNow().UnixMilli())
+			return &appResponse{Status: 200, Body: approvalsBody(rec), EndBody: true}, nil
 		}
 		if verb == http.MethodPost && strings.HasSuffix(path, "/decide") {
 			mu.Lock()
@@ -906,6 +1114,7 @@ func TestChatApprovalConfirmer(t *testing.T) {
 	sess.serviceFn = func(_ int, verb, path string, _ []byte) (*appResponse, error) {
 		if verb == http.MethodGet && path == "/approvals" {
 			rec := approvalRecord("ap_1")
+			rec["requested_at_ms"] = float64(testApprovalNow().UnixMilli())
 			if resolved.Load() {
 				rec["status"] = "approved"
 				return &appResponse{Status: 200, Body: approvalsBody(rec), EndBody: true}, nil
