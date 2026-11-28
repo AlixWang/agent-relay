@@ -85,7 +85,46 @@ type noiseConn struct {
 	recv  *noise.CipherState
 	reasm chunkReassembler
 
-	writeMu sync.Mutex
+	// writeMu is a context-aware mutex. Ordinary chat writes keep the
+	// historical blocking Lock; the approval/sentinel reads and decisions
+	// acquire it with a deadline so they cannot hang behind an unrelated
+	// writer past the confirmation window.
+	writeMu ctxMutex
+}
+
+// ctxMutex is a mutex whose acquisition can be canceled. The zero value is
+// ready to use. Lock preserves the old sync.Mutex blocking behavior for
+// ordinary chat traffic; LockContext is the narrow path used only by the
+// approval list/decide calls.
+type ctxMutex struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (m *ctxMutex) init() {
+	m.once.Do(func() {
+		m.ch = make(chan struct{}, 1)
+		m.ch <- struct{}{}
+	})
+}
+
+func (m *ctxMutex) Lock() {
+	m.init()
+	<-m.ch
+}
+
+func (m *ctxMutex) Unlock() {
+	m.ch <- struct{}{}
+}
+
+func (m *ctxMutex) LockContext(ctx context.Context) error {
+	m.init()
+	select {
+	case <-m.ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (c *noiseConn) close() {
@@ -343,6 +382,48 @@ func (c *noiseConn) sendServiceFrameWithService(ctx context.Context, service int
 	}
 	if err := c.ws.Write(ctx, websocket.MessageBinary, wire); err != nil {
 		return true, newNoiseError("rpc", noiseNetworkClass(err), true, err)
+	}
+	return true, nil
+}
+
+// sendServiceFrameWithServiceContext is the context-aware variant used by the
+// approval list and decision calls (sentinel) and by the confirmation history
+// read. Ordinary chat traffic keeps sendServiceFrameWithService and therefore
+// its historical blocking behavior. The deadline is checked after acquiring
+// the writer and before encryptFrame advances the Noise send cipher, so an
+// expired wait never consumes a nonce.
+func (c *noiseConn) sendServiceFrameWithServiceContext(ctx context.Context, service int, sf *serviceFrame) (writeAttempted bool, err error) {
+	return c.sendServiceFrameWithServiceNotify(ctx, service, sf, nil)
+}
+
+// sendServiceFrameWithServiceNotify additionally invokes onWrite immediately
+// before the WebSocket write. The decision path uses that exact point to
+// release the job lock it held across the final state check and the audit.
+func (c *noiseConn) sendServiceFrameWithServiceNotify(ctx context.Context, service int, sf *serviceFrame, onWrite func()) (writeAttempted bool, err error) {
+	envelope := encodeServiceRequest(service, sf)
+	// A writer already in progress must not hold an approval call past its
+	// context deadline.
+	if err := c.writeMu.LockContext(ctx); err != nil {
+		return false, newNoiseError("rpc", noiseNetworkClass(err), true, err)
+	}
+	defer c.writeMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return false, newNoiseError("rpc", noiseNetworkClass(err), true, err)
+	}
+	wire, err := c.encryptFrame(envelope)
+	if err != nil {
+		return false, err
+	}
+	werr := c.ws.Write(ctx, websocket.MessageBinary, wire)
+	// The hook runs after the frame has been handed to the WebSocket: the
+	// final job check is then serialized with the actual start of the POST, so
+	// a cancellation/completion that returns afterwards cannot precede it.
+	// (It does not wait for the response; that happens in callServiceMode.)
+	if onWrite != nil {
+		onWrite()
+	}
+	if werr != nil {
+		return true, newNoiseError("rpc", noiseNetworkClass(werr), true, werr)
 	}
 	return true, nil
 }

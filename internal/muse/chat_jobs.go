@@ -114,6 +114,9 @@ type ChatJobView struct {
 	Cancel       string     `json:"cancel,omitempty"`
 	CreatedAt    int64      `json:"created_at"`
 	UpdatedAt    int64      `json:"updated_at"`
+	// Approvals is the metadata-only snapshot collected while this job is
+	// waiting. It is never persisted and never carries payload/text or full file paths.
+	Approvals []ChatApprovalView `json:"approvals"`
 }
 
 // ChatStatusView is the settings/status payload (design §5.1).
@@ -169,9 +172,23 @@ type ChatJob struct {
 	DupUser  bool
 	Updated  int64
 
+	// Approval association state. resolvedSID is the transport-level session
+	// id for a main chat (empty for a side chat until set from SessionID);
+	// userMessageID and the round id sets are collected from history without
+	// retaining any payload text.
+	resolvedSID      string
+	userMessageID    string
+	roundMessageIDs  map[string]bool
+	roundToolCallIDs map[string]bool
+	roundAmbiguous   bool
+	approvals        []ChatApprovalView
+
 	session chatSession
 	cancel  context.CancelFunc
 	done    chan struct{}
+	// nowFn applies approval expiry when a cached snapshot is served. It is
+	// the Service clock in production; nil falls back to time.Now.
+	nowFn func() time.Time
 }
 
 type chatIdem struct {
@@ -322,10 +339,11 @@ func (s *Service) StartChat(ctx context.Context, req ChatStartRequest) (*ChatJob
 	job := &ChatJob{
 		ID: id, AccountID: account.ID, PeerID: peerID,
 		SessionID: sessionID, Session: "main", Visibility: visibility,
-		Budget: budget, Text: text, TextHash: hash, NodeID: chatNodeID(account.ID),
+		resolvedSID: sessionID,
+		Budget:      budget, Text: text, TextHash: hash, NodeID: chatNodeID(account.ID),
 		RequestID: requestID, Actor: actor, CreatedAt: now.Unix(),
 		Status: ChatStatusPreparing, Updated: now.Unix(),
-		cancel: hardCancel, done: make(chan struct{}),
+		cancel: hardCancel, done: make(chan struct{}), nowFn: s.now,
 	}
 	job.TextLen = len([]rune(text))
 	if sessionID != "" {
@@ -765,6 +783,9 @@ func (s *Service) driveChat(ctx context.Context, job *ChatJob) chatOutcome {
 	}
 	baseline := maxChatSeq(baselineEvents.ChatEvents)
 	job.setBaseline(baseline)
+	if sid := chatResolvedSessionID(sess); sid != "" {
+		job.setResolvedSessionID(sid)
+	}
 	if job.SessionID != "" && baseline == 0 && len(baselineEvents.ChatEvents) == 0 {
 		return chatOutcome{Status: ChatStatusFailed, Stage: "sending",
 			Error: &ChatError{Code: "unknown_session", Class: "sending"}}
@@ -876,6 +897,9 @@ func (s *Service) confirmChat(ctx context.Context, sess chatSession, job *ChatJo
 		hist, err := sess.History(cctx, job.SessionID, 20, 0)
 		if err == nil {
 			if seq, dup, found := findChatUser(hist.ChatEvents, job.BaselineValue(), job.Text); found {
+				if mid := eventMessageIDAt(hist.ChatEvents, seq); mid != "" {
+					job.setUserMessageID(mid)
+				}
 				return seq, dup, stats
 			}
 			job.bumpLastSeq(maxChatSeq(hist.ChatEvents))
@@ -910,6 +934,7 @@ func (s *Service) waitForReply(ctx context.Context, sess chatSession, job *ChatJ
 	reconnects := 0
 	var lastParse chatParseResult
 	stats := chatPollStats{}
+	approvalPoll := &chatApprovalPoller{}
 
 	for {
 		if job.cancelRequested() {
@@ -952,6 +977,7 @@ func (s *Service) waitForReply(ctx context.Context, sess chatSession, job *ChatJ
 				sess = next
 				consecutive = 0
 			}
+			s.maybePollApprovals(ctx, sess, job, approvalPoll)
 			if !s.sleepChatPoll(ctx, poll) {
 				if job.cancelRequested() {
 					return cancelledOutcome(job)
@@ -961,6 +987,9 @@ func (s *Service) waitForReply(ctx context.Context, sess chatSession, job *ChatJ
 			continue
 		}
 		consecutive = 0
+		if sid := chatResolvedSessionID(sess); sid != "" {
+			job.setResolvedSessionID(sid)
+		}
 		stats.HistoryReads++
 		if maxSeq > lastSeq {
 			stats.NewEventPolls++
@@ -982,6 +1011,8 @@ func (s *Service) waitForReply(ctx context.Context, sess chatSession, job *ChatJ
 		}
 		lastSeq = maxSeq
 
+		job.noteRoundEvents(events)
+		s.maybePollApprovals(ctx, sess, job, approvalPoll)
 		parse := parseChatEvents(events, job.BaselineValue(), job.SessionID, job.UserSeqValue())
 		lastParse = parse
 		if parse.DraftText != "" {
@@ -1463,7 +1494,8 @@ func (j *ChatJob) view(duplicate bool) *ChatJobView {
 	defer j.mu.Unlock()
 	v := &ChatJobView{
 		ChatID: j.ID, Status: j.Status, PeerID: j.PeerID, AccountID: j.AccountID,
-		Session: j.Session, Visibility: j.Visibility, BudgetSecs: int(j.Budget / time.Second),
+		Approvals: j.approvalViewsLocked(),
+		Session:   j.Session, Visibility: j.Visibility, BudgetSecs: int(j.Budget / time.Second),
 		BaselineSeq: j.Baseline, UserSeq: j.UserSeq, SentAt: j.SentAt,
 		ConfirmedAt: j.Confirm, DeadlineAt: j.Deadline,
 		Reply: j.Reply, Confidence: j.Conf, Warnings: append([]string(nil), j.Warnings...),

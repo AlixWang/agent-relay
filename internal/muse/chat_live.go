@@ -68,6 +68,27 @@ type liveChatSession struct {
 	peerID string
 }
 
+// resolvedSessionID exposes the main-chat session id resolved by
+// resolveSession. It is read-only and only used by the approval association
+// logic; it is never copied into a public job snapshot or audit detail.
+func (l *liveChatSession) resolvedSessionID() string {
+	if l == nil {
+		return ""
+	}
+	l.mainMu.Lock()
+	defer l.mainMu.Unlock()
+	return l.mainSessionID
+}
+
+// chatResolvedSessionID returns the transport-level session id when the
+// concrete session exposes one. Test doubles may implement the same method.
+func chatResolvedSessionID(sess chatSession) string {
+	if r, ok := sess.(interface{ resolvedSessionID() string }); ok {
+		return strings.TrimSpace(r.resolvedSessionID())
+	}
+	return ""
+}
+
 func (l *liveChatSession) setJobContext(chatID, peerID string) {
 	if l == nil {
 		return
@@ -168,14 +189,28 @@ func (l *liveChatSession) Close() {
 }
 
 // serviceCall is the probe-only door to another gateway service on this same
-// connection. It is not used by chat.send/history/cancel.
+// connection. It is not used by chat.send/history/cancel. It uses the
+// context-aware writer so a busy Noise writer cannot hold a sentinel call past
+// its deadline.
 func (l *liveChatSession) serviceCall(ctx context.Context, service int, verb, path string,
 	body []byte) (*appResponse, error) {
 
 	if l == nil || l.cc == nil {
 		return nil, newNoiseError("probe", "connection_closed", true, nil)
 	}
-	return l.cc.callService(ctx, service, verb, path, body, nil)
+	return l.cc.callServiceContext(ctx, service, verb, path, body, nil)
+}
+
+// serviceCallNotify is serviceCall plus a hook invoked immediately after the
+// encrypted frame has been written (before the response is awaited). Only the
+// final approval decision uses it.
+func (l *liveChatSession) serviceCallNotify(ctx context.Context, service int, verb, path string,
+	body []byte, onWrite func()) (*appResponse, error) {
+
+	if l == nil || l.cc == nil {
+		return nil, newNoiseError("probe", "connection_closed", true, nil)
+	}
+	return l.cc.callServiceNotify(ctx, service, verb, path, body, nil, onWrite)
 }
 
 func chatNodeID(accountID string) string {
@@ -522,12 +557,21 @@ func mainChatSessionID(entries []chatSessionListEntry) string {
 	return ""
 }
 
+// chatConnCall is one unary request call on the chat connection. Normal chat
+// uses (*chatConn).call; the bounded confirmation history uses the
+// context-aware service-0 variant.
+type chatConnCall func(ctx context.Context, verb, path string, body []byte, headers []noiseHeader) (*appResponse, error)
+
 // resolveSession maps the job's empty session id (member main chat) to the
 // explicit id both /chat/stream and /chat/history understand. It is cached per
 // connection; a side-chat id is returned unchanged without a lookup. A
 // resolution failure is returned before any write, so the job fails as a
 // send failure instead of silently sending and then reporting unknown.
 func (l *liveChatSession) resolveSession(ctx context.Context, sessionID string) (string, error) {
+	return l.resolveSessionVia(ctx, sessionID, l.cc.call)
+}
+
+func (l *liveChatSession) resolveSessionVia(ctx context.Context, sessionID string, call chatConnCall) (string, error) {
 	if sessionID != "" {
 		return sessionID, nil
 	}
@@ -543,7 +587,7 @@ func (l *liveChatSession) resolveSession(ctx context.Context, sessionID string) 
 	}
 
 	rctx, cancel := context.WithTimeout(ctx, chatSessionsTimeout)
-	resp, err := l.cc.call(rctx, http.MethodGet, chatSessionsPath, nil, nil)
+	resp, err := call(rctx, http.MethodGet, chatSessionsPath, nil, nil)
 	cancel()
 	if err != nil {
 		cf := chatFailureFromNoise("session_list", err)
@@ -575,18 +619,37 @@ func (l *liveChatSession) resolveSession(ctx context.Context, sessionID string) 
 	return id, nil
 }
 
+// chatHistoryWithinSession is implemented by the live session. It is the same
+// history read but uses the context-aware writer so the approval confirmer can
+// bound it by the absolute confirmation deadline even while the Noise writer is
+// busy. Ordinary chat history keeps the historical call path.
+type chatHistoryWithinSession interface {
+	HistoryWithin(ctx context.Context, sessionID string, limit int, beforeSeq int64) (*chatHistoryResponse, error)
+}
+
 func (l *liveChatSession) History(ctx context.Context, sessionID string, limit int, beforeSeq int64) (*chatHistoryResponse, error) {
+	return l.historyVia(ctx, sessionID, limit, beforeSeq, l.cc.call)
+}
+
+func (l *liveChatSession) HistoryWithin(ctx context.Context, sessionID string, limit int, beforeSeq int64) (*chatHistoryResponse, error) {
+	call := func(ctx context.Context, verb, path string, body []byte, headers []noiseHeader) (*appResponse, error) {
+		return l.cc.callServiceContext(ctx, 0, verb, path, body, headers)
+	}
+	return l.historyVia(ctx, sessionID, limit, beforeSeq, call)
+}
+
+func (l *liveChatSession) historyVia(ctx context.Context, sessionID string, limit int, beforeSeq int64, call chatConnCall) (*chatHistoryResponse, error) {
 	if limit <= 0 || limit > 50 {
 		limit = 20
 	}
-	sid, serr := l.resolveSession(ctx, sessionID)
+	sid, serr := l.resolveSessionVia(ctx, sessionID, call)
 	if serr != nil {
 		return nil, serr
 	}
 	path := chatHistoryPath(sid, limit, beforeSeq)
 	rctx, cancel := context.WithTimeout(ctx, chatHistoryTimeout)
 	defer cancel()
-	resp, err := l.cc.call(rctx, http.MethodGet, path, nil, nil)
+	resp, err := call(rctx, http.MethodGet, path, nil, nil)
 	if err != nil {
 		return nil, chatFailureFromNoise("history", err)
 	}

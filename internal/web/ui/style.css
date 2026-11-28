@@ -2447,6 +2447,38 @@ button.ack-badge:is(.ok, .warn) {
 .mchat-boundary .icon { width: 28px; height: 28px; opacity: 0.5; }
 .mchat-attachments { margin: 6px 0 0; padding-left: 1.1em; color: var(--muted); font-size: var(--fs-xs); }
 .mchat-countdown { font-variant-numeric: tabular-nums; }
+
+/* R3 console approval cards. The card is metadata-only and visually separate
+   from the member's chat bubble content; deny is always the first button. */
+.mchat-approvals { display: grid; gap: var(--s-2); margin-top: var(--s-3); }
+.mchat-approval-card {
+  display: grid; gap: 6px; padding: var(--s-3);
+  border: 1px solid var(--border); border-radius: var(--r-md);
+  background: var(--bg); font-size: var(--fs-sm);
+}
+.mchat-approval-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; font-size: var(--fs-xs); }
+.mchat-approval-source { font-weight: 600; color: var(--muted); margin-right: 6px; }
+.mchat-approval-action { font-weight: 600; overflow-wrap: anywhere; }
+.mchat-approval-meta { display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; color: var(--muted); font-size: var(--fs-xs); }
+.mchat-approval-meta code { overflow-wrap: anywhere; }
+.mchat-approval-notice {
+  margin: 0; padding: 7px 9px; border-left: 3px solid var(--warn);
+  background: var(--bg-subtle); border-radius: 0 var(--r-sm) var(--r-sm) 0;
+  color: var(--muted); font-size: var(--fs-xs); line-height: 1.6;
+}
+.mchat-approval-state { margin: 0; font-size: var(--fs-xs); }
+.mchat-approval-state.info { color: var(--muted); }
+.mchat-approval-state.ok { color: var(--ok); }
+.mchat-approval-state.warn { color: var(--warn); }
+.mchat-approval-state.bad { color: var(--bad); }
+.mchat-approval-frozen { margin: 0; color: var(--warn); font-size: var(--fs-xs); line-height: 1.6; }
+.mchat-approval-actions { display: flex; gap: var(--s-2); flex-wrap: wrap; }
+.mchat-approval-actions .btn:first-child { font-weight: 600; }
+.mchat-approval-error { margin: 0; }
+.mchat-approval-foot { display: flex; gap: var(--s-2); align-items: baseline; flex-wrap: wrap; font-size: var(--fs-xs); }
+.mchat-approval-details summary { cursor: pointer; color: var(--muted); }
+.mchat-approval-details code { overflow-wrap: anywhere; }
+.mchat-approval-expiry { font-variant-numeric: tabular-nums; }
 .chat-reply { display: flex; flex-direction: column; gap: var(--s-2); }
 
 /* Work Queue */

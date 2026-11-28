@@ -15,9 +15,18 @@ import (
 type fakeChatSession struct {
 	mu sync.Mutex
 
-	historyFn func(call, limit int, before int64) (*chatHistoryResponse, error)
-	sendFn    func(text string) (chatSendResult, error)
-	cancelFn  func(sessionID string) (chatCancelResult, error)
+	historyFn    func(call, limit int, before int64) (*chatHistoryResponse, error)
+	historyCtxFn func(ctx context.Context, call, limit int, before int64) (*chatHistoryResponse, error)
+	sendFn       func(text string) (chatSendResult, error)
+	cancelFn     func(sessionID string) (chatCancelResult, error)
+	serviceFn    func(service int, verb, path string, body []byte) (*appResponse, error)
+	// serviceCtxFn/historyCtxFn are context-aware variants used by the
+	// confirmation-deadline tests; they take precedence when set.
+	serviceCtxFn func(ctx context.Context, service int, verb, path string, body []byte) (*appResponse, error)
+	// notifyFn implements the optional serviceCallNotify interface used by the
+	// decision dispatch path (final job check / wire-write serialization).
+	notifyFn    func(ctx context.Context, service int, verb, path string, body []byte, onWrite func()) (*appResponse, error)
+	resolvedSID string
 
 	historyCalls int
 	sendCalls    int
@@ -34,15 +43,20 @@ type probeCall struct {
 	body    string
 }
 
-func (f *fakeChatSession) History(_ context.Context, _ string, limit int, before int64) (*chatHistoryResponse, error) {
+func (f *fakeChatSession) History(ctx context.Context, _ string, limit int, before int64) (*chatHistoryResponse, error) {
 	f.mu.Lock()
 	f.historyCalls++
 	call := f.historyCalls
+	ctxFn := f.historyCtxFn
+	fn := f.historyFn
 	f.mu.Unlock()
-	if f.historyFn == nil {
+	if ctxFn != nil {
+		return ctxFn(ctx, call, limit, before)
+	}
+	if fn == nil {
 		return &chatHistoryResponse{}, nil
 	}
-	return f.historyFn(call, limit, before)
+	return fn(call, limit, before)
 }
 
 func (f *fakeChatSession) Send(_ context.Context, _, text, _ string) (chatSendResult, error) {
@@ -66,11 +80,41 @@ func (f *fakeChatSession) Cancel(_ context.Context, sessionID string) (chatCance
 	return chatCancelResult{Sent: true, Status: 200}, nil
 }
 
-func (f *fakeChatSession) serviceCall(_ context.Context, service int, verb, path string, body []byte) (*appResponse, error) {
+func (f *fakeChatSession) serviceCall(ctx context.Context, service int, verb, path string, body []byte) (*appResponse, error) {
 	f.mu.Lock()
 	f.serviceCalls = append(f.serviceCalls, probeCall{service: service, verb: verb, path: path, body: string(body)})
+	ctxFn := f.serviceCtxFn
+	fn := f.serviceFn
 	f.mu.Unlock()
+	if ctxFn != nil {
+		return ctxFn(ctx, service, verb, path, body)
+	}
+	if fn != nil {
+		return fn(service, verb, path, body)
+	}
 	return &appResponse{Status: 200, Body: []byte(`{"approvals":[]}`), EndBody: true}, nil
+}
+
+// serviceCallNotify is the optional write-start-hook path used by the final
+// approval decision. Without a test hook it behaves like serviceCall and calls
+// onWrite once, just as the live transport does after writing the frame.
+func (f *fakeChatSession) serviceCallNotify(ctx context.Context, service int, verb, path string, body []byte, onWrite func()) (*appResponse, error) {
+	f.mu.Lock()
+	notifyFn := f.notifyFn
+	f.mu.Unlock()
+	if notifyFn != nil {
+		return notifyFn(ctx, service, verb, path, body, onWrite)
+	}
+	if onWrite != nil {
+		onWrite()
+	}
+	return f.serviceCall(ctx, service, verb, path, body)
+}
+
+func (f *fakeChatSession) resolvedSessionID() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.resolvedSID
 }
 
 func (f *fakeChatSession) Close() {

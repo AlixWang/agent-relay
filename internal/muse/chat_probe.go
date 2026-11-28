@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -56,26 +57,67 @@ func (s *Service) ProbeApprovals(ctx context.Context, chatID string) (*ChatProbe
 	if err != nil {
 		return nil, err
 	}
-	cctx, cancel := context.WithTimeout(ctx, chatProbeTimeout)
-	defer cancel()
-	resp, err := sess.serviceCall(cctx, chatProbeService, http.MethodGet, chatProbeApprovals, nil)
+	resp, err := callApprovalsService(ctx, sess, chatProbeTimeout)
 	if err != nil {
 		return nil, err
 	}
 	return &ChatProbeResult{Service: chatProbeService, Status: resp.Status, Body: resp.Body}, nil
 }
 
-// ProbeDecide runs one P2 step. decision must be deny or allow_once;
-// allow_always is deliberately unreachable. variant selects exactly one of the
-// three documented request-body candidates:
+// callApprovalsService issues the one documented approvals list call on
+// sentinel service 1. It is shared by the hidden probe and the waiting-job
+// poller, so the wire path can never drift between them.
+func callApprovalsService(ctx context.Context, sess chatProbeSession, timeout time.Duration) (*appResponse, error) {
+	if sess == nil {
+		return nil, ErrChatNotActive
+	}
+	if timeout <= 0 {
+		timeout = chatProbeTimeout
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return sess.serviceCall(cctx, chatProbeService, http.MethodGet, chatProbeApprovals, nil)
+}
+
+// probeDecideOnSession is the private wire-level decision helper. It has no
+// chat-id or job lookup: the caller must pass the session it already validated
+// and pinned (DecideApproval does). Keeping it unexported and off the HTTP
+// mux is deliberate — there is no second, less-guarded decision entry point.
+// decision must be deny or allow_once; allow_always is unreachable. variant
+// selects exactly one of the three documented request-body candidates:
 //
 //	with_id       {"approval_id":"...","decision":"..."}
 //	decision_only {"decision":"..."}
 //	empty         {}
 //
-// A 2xx only means the request was accepted. The caller must re-run
-// ProbeApprovals (and watch history) to see whether the decision took effect.
-func (s *Service) ProbeDecide(ctx context.Context, chatID, approvalID, decision, variant string) (*ChatProbeResult, error) {
+// A 2xx only means the request was accepted. The caller must re-run the list
+// (and watch history) to see whether the decision took effect.
+func probeDecideOnSession(ctx context.Context, sess chatProbeSession, approvalID, decision, variant string) (*ChatProbeResult, error) {
+	return probeDecideOnSessionNotify(ctx, sess, approvalID, decision, variant, nil)
+}
+
+// chatWriteNotifySession is implemented by the live chat session. onWrite is
+// invoked exactly once after the encrypted request frame has been handed to
+// the WebSocket (the POST has started) and before the response is awaited; the
+// decision path uses it to release job.mu only at that point.
+type chatWriteNotifySession interface {
+	serviceCallNotify(ctx context.Context, service int, verb, path string, body []byte, onWrite func()) (*appResponse, error)
+}
+
+// probeDecideOnSessionNotify is probeDecideOnSession with a write-start hook.
+// onWrite is guaranteed to be called exactly once on every return path, so a
+// caller holding a lock for the final check can release it safely.
+func probeDecideOnSessionNotify(ctx context.Context, sess chatProbeSession, approvalID, decision, variant string, onWrite func()) (*ChatProbeResult, error) {
+	var once sync.Once
+	notify := func() {
+		once.Do(func() {
+			if onWrite != nil {
+				onWrite()
+			}
+		})
+	}
+	defer notify()
+
 	approvalID = strings.TrimSpace(approvalID)
 	if !chatApprovalIDPattern.MatchString(approvalID) {
 		return nil, admissionErr(400, "invalid_approval_id", 0)
@@ -87,6 +129,9 @@ func (s *Service) ProbeDecide(ctx context.Context, chatID, approvalID, decision,
 		return nil, admissionErr(400, "probe_allow_always_forbidden", 0)
 	default:
 		return nil, admissionErr(400, "invalid_decision", 0)
+	}
+	if sess == nil {
+		return nil, ErrChatNotActive
 	}
 
 	var body []byte
@@ -101,14 +146,17 @@ func (s *Service) ProbeDecide(ctx context.Context, chatID, approvalID, decision,
 		return nil, admissionErr(400, "invalid_probe_variant", 0)
 	}
 
-	sess, err := s.probeSession(chatID)
-	if err != nil {
-		return nil, err
-	}
 	cctx, cancel := context.WithTimeout(ctx, chatProbeTimeout)
 	defer cancel()
 	path := fmt.Sprintf(chatProbeDecidePath, url.PathEscape(approvalID))
-	resp, err := sess.serviceCall(cctx, chatProbeService, http.MethodPost, path, body)
+	var resp *appResponse
+	var err error
+	if notifySess, ok := sess.(chatWriteNotifySession); ok {
+		resp, err = notifySess.serviceCallNotify(cctx, chatProbeService, http.MethodPost, path, body, notify)
+	} else {
+		notify()
+		resp, err = sess.serviceCall(cctx, chatProbeService, http.MethodPost, path, body)
+	}
 	if err != nil {
 		return nil, err
 	}

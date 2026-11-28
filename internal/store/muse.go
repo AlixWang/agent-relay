@@ -39,13 +39,18 @@ type MuseAccount struct {
 	// authorization. It is reset to zero whenever the account's cookie or peer
 	// binding changes. The chat_consent_* columns are reused as enabled_at/by;
 	// chat_consent_version/evidence are deprecated and must not be read/written.
-	ChatEnabled    bool
-	ChatEnabledAt  int64
-	ChatEnabledBy  string
-	LastChatAt     int64
-	LastChatStatus string
-	AuthorizedAt   int64
-	UpdatedAt      int64
+	ChatEnabled   bool
+	ChatEnabledAt int64
+	ChatEnabledBy string
+	// ApprovalEnabled is a separate administrator switch (D6): enabling
+	// direct chat must not imply permission to decide the member's Muse
+	// runtime approvals. Default 0; also reset when the account identity
+	// changes (new cookie or peer rebinding).
+	ApprovalEnabled bool
+	LastChatAt      int64
+	LastChatStatus  string
+	AuthorizedAt    int64
+	UpdatedAt       int64
 }
 
 type rowScanner interface {
@@ -60,18 +65,20 @@ const museAccountColumns = `id,peer_id,COALESCE(label,''),COALESCE(cookies_enc,'
 	COALESCE(last_wake_error,''),COALESCE(last_wake_state,''),
 	COALESCE(auto_wake,1),COALESCE(enabled,1),
 	COALESCE(chat_enabled,0),COALESCE(chat_consent_at,0),COALESCE(chat_consent_by,''),
+	COALESCE(approval_enabled,0),
 	COALESCE(last_chat_at,0),COALESCE(last_chat_status,''),
 	authorized_at,updated_at`
 
 func scanMuseAccount(sc rowScanner) (*MuseAccount, error) {
 	var a MuseAccount
-	var attemptOK, wakeOK, autoWake, enabled, chatEnabled int
+	var attemptOK, wakeOK, autoWake, enabled, chatEnabled, approvalEnabled int
 	err := sc.Scan(&a.ID, &a.PeerID, &a.Label, &a.CookiesEnc, &a.CookiesExp,
 		&a.SessionStatus, &a.VMID, &a.VMState, &a.VMStateAt, &a.AuthState, &a.LastError,
 		&a.LastKeepaliveAt, &a.LastAttemptAt, &attemptOK,
 		&a.LastWakeAt, &wakeOK, &a.LastWakeError, &a.LastWakeState,
 		&autoWake, &enabled,
 		&chatEnabled, &a.ChatEnabledAt, &a.ChatEnabledBy,
+		&approvalEnabled,
 		&a.LastChatAt, &a.LastChatStatus,
 		&a.AuthorizedAt, &a.UpdatedAt)
 	if err != nil {
@@ -82,6 +89,7 @@ func scanMuseAccount(sc rowScanner) (*MuseAccount, error) {
 	a.AutoWake = autoWake != 0
 	a.Enabled = enabled != 0
 	a.ChatEnabled = chatEnabled != 0
+	a.ApprovalEnabled = approvalEnabled != 0
 	return &a, nil
 }
 
@@ -91,14 +99,15 @@ func (s *sqliteStore) CreateMuseAccount(a *MuseAccount) error {
 		auth_state,last_error,last_keepalive_at,last_attempt_at,last_attempt_ok,
 		last_wake_at,last_wake_ok,last_wake_error,last_wake_state,
 		auto_wake,enabled,
-		chat_enabled,chat_consent_at,chat_consent_by,
+		chat_enabled,chat_consent_at,chat_consent_by,approval_enabled,
 		last_chat_at,last_chat_status,authorized_at,updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		a.ID, a.PeerID, a.Label, a.CookiesEnc, a.CookiesExp, a.SessionStatus, a.VMID, a.VMState, a.VMStateAt,
 		a.AuthState, a.LastError, a.LastKeepaliveAt, a.LastAttemptAt, boolToInt(a.LastAttemptOK),
 		a.LastWakeAt, boolToInt(a.LastWakeOK), a.LastWakeError, a.LastWakeState,
 		boolToInt(a.AutoWake), boolToInt(a.Enabled),
 		boolToInt(a.ChatEnabled), a.ChatEnabledAt, a.ChatEnabledBy,
+		boolToInt(a.ApprovalEnabled),
 		a.LastChatAt, a.LastChatStatus, a.AuthorizedAt, a.UpdatedAt)
 	return err
 }
@@ -123,6 +132,28 @@ func (s *sqliteStore) GetMuseAccountByPeer(peerID string) (*MuseAccount, error) 
 		return nil, err
 	}
 	return a, nil
+}
+
+// ListMuseAccountsForPeerPrune returns exactly the Muse accounts that
+// PrunePeers will delete for this cutoff (same "last_seen>0 && last_seen<"
+// predicate). It is read-only and runs before the pruning transaction.
+func (s *sqliteStore) ListMuseAccountsForPeerPrune(olderThan int64) ([]*MuseAccount, error) {
+	rows, err := s.db.Query(`SELECT `+museAccountColumns+` FROM muse_accounts
+		WHERE peer_id IN (SELECT id FROM peers WHERE last_seen>0 AND last_seen<?)
+		ORDER BY peer_id`, olderThan)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*MuseAccount{}
+	for rows.Next() {
+		a, err := scanMuseAccount(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
 }
 
 func (s *sqliteStore) ListMuseAccounts() ([]*MuseAccount, error) {
@@ -151,7 +182,7 @@ func (s *sqliteStore) SaveMuseAccount(a *MuseAccount) error {
 		auth_state=?,last_error=?,last_keepalive_at=?,last_attempt_at=?,last_attempt_ok=?,
 		last_wake_at=?,last_wake_ok=?,last_wake_error=?,last_wake_state=?,
 		auto_wake=?,enabled=?,
-		chat_enabled=?,chat_consent_at=?,chat_consent_by=?,
+		chat_enabled=?,chat_consent_at=?,chat_consent_by=?,approval_enabled=?,
 		last_chat_at=?,last_chat_status=?,authorized_at=?,updated_at=?
 		WHERE id=?`,
 		a.PeerID, a.Label, a.CookiesEnc, a.CookiesExp, a.SessionStatus, a.VMID, a.VMState, a.VMStateAt,
@@ -159,6 +190,7 @@ func (s *sqliteStore) SaveMuseAccount(a *MuseAccount) error {
 		a.LastWakeAt, boolToInt(a.LastWakeOK), a.LastWakeError, a.LastWakeState,
 		boolToInt(a.AutoWake), boolToInt(a.Enabled),
 		boolToInt(a.ChatEnabled), a.ChatEnabledAt, a.ChatEnabledBy,
+		boolToInt(a.ApprovalEnabled),
 		a.LastChatAt, a.LastChatStatus, a.AuthorizedAt, a.UpdatedAt, a.ID)
 	if err != nil {
 		return err
@@ -203,6 +235,37 @@ func (s *sqliteStore) SetMuseChatAccess(id string, enabled bool, at int64, by,
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("unknown muse account %q", id)
+	}
+	if _, err := tx.Exec(`INSERT INTO audit_log(ts,actor,action,detail) VALUES(?,?,?,?)`,
+		auditAt, actor, action, detail); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// SetMuseApprovalAccess writes the per-member runtime-approval switch and its
+// audit row in one transaction. It is deliberately separate from chat access
+// (D6): enabling chat never implies permission to decide approvals. The column
+// has no timestamp companions; the audit row is the record of who toggled it.
+func (s *sqliteStore) SetMuseApprovalAccess(id string, enabled bool, actor, action, detail string, auditAt int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE muse_accounts SET approval_enabled=? WHERE id=?`, boolToInt(enabled), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		// SQLite may report zero changed rows when the value is already the
+		// requested one; distinguish that from a genuinely unknown account.
+		var one int
+		if qerr := tx.QueryRow(`SELECT 1 FROM muse_accounts WHERE id=?`, id).Scan(&one); qerr == sql.ErrNoRows {
+			return fmt.Errorf("unknown muse account %q", id)
+		} else if qerr != nil {
+			return qerr
+		}
 	}
 	if _, err := tx.Exec(`INSERT INTO audit_log(ts,actor,action,detail) VALUES(?,?,?,?)`,
 		auditAt, actor, action, detail); err != nil {

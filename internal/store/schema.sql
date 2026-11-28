@@ -329,6 +329,9 @@ CREATE TABLE IF NOT EXISTS muse_accounts (
     chat_enabled          INTEGER DEFAULT 0,
     chat_consent_at       INTEGER DEFAULT 0,
     chat_consent_by       TEXT DEFAULT '',
+    -- Per-member runtime-approval switch (D6). Separate from chat_enabled:
+    -- opening chat never implies consent to decide Muse approvals. Default 0.
+    approval_enabled      INTEGER DEFAULT 0,
     chat_consent_version  INTEGER DEFAULT 0,
     chat_consent_evidence TEXT DEFAULT '',
     last_chat_at          INTEGER DEFAULT 0,
@@ -342,6 +345,7 @@ ALTER TABLE muse_accounts ADD COLUMN vm_state_at INTEGER DEFAULT 0;
 ALTER TABLE muse_accounts ADD COLUMN chat_enabled INTEGER DEFAULT 0;
 ALTER TABLE muse_accounts ADD COLUMN chat_consent_at INTEGER DEFAULT 0;
 ALTER TABLE muse_accounts ADD COLUMN chat_consent_by TEXT DEFAULT '';
+ALTER TABLE muse_accounts ADD COLUMN approval_enabled INTEGER DEFAULT 0;
 ALTER TABLE muse_accounts ADD COLUMN chat_consent_version INTEGER DEFAULT 0;
 ALTER TABLE muse_accounts ADD COLUMN chat_consent_evidence TEXT DEFAULT '';
 ALTER TABLE muse_accounts ADD COLUMN last_chat_at INTEGER DEFAULT 0;

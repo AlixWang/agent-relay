@@ -35,6 +35,10 @@ export const museState = {
   // text selection / scroll anchoring.
   chatSig: '',
   chatSeen: null,
+  // Approval card local-only state: an in-flight decision and the last error
+  // per approval id. Server state lives in job.approvals from the thread view.
+  chatApprovalBusy: {},
+  chatApprovalError: {},
 };
 
 const MUSE_ACCOUNTS = '/admin/muse/accounts';
@@ -737,6 +741,20 @@ const CHAT_CODE_TEXT = {
   muse_upstream_rate_limited: 'Muse 上游限流，请稍后重试。',
   muse_egress_forbidden: 'Muse 网关拒绝了本次出口。',
   muse_protocol_drift: 'Muse 协议形状异常，已停止。',
+  muse_approval_access_required: '该成员尚未开通审批代批；请在对话设置中单独开启。',
+  already_deciding: '同一审批已有决策正在提交，请等待结果；不要重复点击。',
+  approval_not_pending: '该审批已不在待处理状态（可能已过期或被处理）；卡片已刷新，请去 Muse 核对。',
+  approval_access_changed: '审批授权在决策期间发生了变化（撤销/重新开通/换绑）；本次决策已取消，请刷新后重新操作。',
+  approval_expired: '该审批已过期，不能在这里决策；请去 Muse 核对。',
+  chat_not_waiting: '该对话当前不在等待回复的审批窗口，不能决策。',
+  approval_unassociated: '该审批未关联到本轮对话，不能在控制台决策。',
+  decision_not_allowed: '当前 eligibility 不允许这个决策；卡片已刷新。',
+  allow_always_forbidden: '不允许长期授权（allow_always）；只能拒绝或允许一次。',
+  approval_conflict: '上游返回冲突：审批可能已被他人处理；请刷新后去 Muse 核对。',
+  muse_approval_failed: '上游拒绝了本次决策请求，未生效。',
+  muse_approval_unknown: '决策传输失败，状态未知；请去 Muse 核对，不要重复提交。',
+  muse_approval_unavailable: '暂时读不到审批列表，无法确认当前状态。',
+  muse_approval_frozen: '对话已结束等待，审批仍在 Muse 待处理。',
 };
 
 export function museChatCodeText(code) {
@@ -791,6 +809,7 @@ function showChatError(msg) {
 function threadJobFromView(v, text = '') {
   return {
     chat_id: v.chat_id,
+    account_id: v.account_id || '',
     status: v.status,
     session: v.session || '',
     visibility: v.visibility || '',
@@ -809,6 +828,7 @@ function threadJobFromView(v, text = '') {
     deadline_at: v.deadline_at || 0,
     created_at: v.created_at || Math.floor(Date.now() / 1000),
     updated_at: v.updated_at || 0,
+    approvals: v.approvals || [],
   };
 }
 
@@ -873,6 +893,129 @@ function chatStatusLine(job) {
   return parts.join('');
 }
 
+// museApprovalCountdown renders the approval's own expiry. It is separate
+// from the job budget countdown in the status line: one can outlive the other.
+export function museApprovalCountdown(expiresAtMS, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!expiresAtMS) return '';
+  const left = Math.round(Number(expiresAtMS) / 1000 - nowSec);
+  if (!Number.isFinite(left)) return '';
+  if (left <= 0) return '已过期';
+  if (left >= 60) return Math.floor(left / 60) + ' 分钟';
+  return left + 's';
+}
+
+// museApprovalCardExpired is the client-side backstop for the cached-card
+// case: the server projects expire-at serving time, and the live tick uses the
+// same timestamp to disable buttons without waiting for the next poll. An
+// absent timestamp is not treated as expired (upstream status stays the source
+// of truth).
+export function museApprovalCardExpired(a, nowMs = Date.now()) {
+  const expires = Number((a && a.request_expires_at_ms) || 0);
+  return expires > 0 && Number(nowMs) >= expires;
+}
+
+function approvalAssociation(a) {
+  switch (a && a.association) {
+    case 'round': return { cls: 'ok', label: '已关联本轮次' };
+    case 'session': return { cls: 'warn', label: '仅同会话 · 只读' };
+    default: return { cls: 'muted', label: '未关联 · 只读' };
+  }
+}
+
+function approvalStateText(a) {
+  switch (a && a.state) {
+    case 'submitted': return { tone: 'info', text: '决策已提交，等待确认…' };
+    case 'confirmed': return { tone: 'ok', text: '决策已确认生效（agent 已继续）。' };
+    case 'unconfirmed':
+      if (!a.status_changed) return { tone: 'warn', text: '决策已提交，状态未确认。' };
+      return a.agent_continued === 'unknown'
+        ? { tone: 'warn', text: '决策已生效，但未确认 agent 是否继续；去 Muse 核对。' }
+        : { tone: 'warn', text: '决策已生效，但未见 agent 继续；去 Muse 核对。' };
+    case 'conflict': return { tone: 'bad', text: '状态冲突：审批可能已被他人处理；请去 Muse 核对。' };
+    case 'failed': return { tone: 'bad', text: '决策提交失败；未确认是否生效，请去 Muse 核对。' };
+    case 'expired': return { tone: 'warn', text: '审批已过期（以 Muse 状态为准）。' };
+    default: return null;
+  }
+}
+
+function approvalActionText(a) {
+  // Only the validated method token is rendered. Free-text upstream labels
+  // (display/display_name) may contain commands or paths, so the server drops
+  // them and the card must not fall back to them either.
+  const method = (a && a.method) || '';
+  if (method) return method;
+  return '动作摘要未提供';
+}
+
+export function museApprovalCardHTML(a, job) {
+  const id = String((a && a.approval_id) || '');
+  if (!id) return '';
+  const busy = !!museState.chatApprovalBusy[id];
+  const err = museState.chatApprovalError[id] || '';
+  const state = (a && a.state) || 'pending';
+  const frozen = !!(a && a.frozen) || !CHAT_ACTIVE.has(job && job.status);
+  const assoc = approvalAssociation(a);
+  const stateLine = approvalStateText(a);
+  const expires = Number((a && a.request_expires_at_ms) || 0);
+  const expiry = expires
+    ? `<span class="mchat-approval-expiry" data-approval-expires="${expires}"></span>`
+    : '<span class="muted xs">上游未提供</span>';
+  const scopeKeys = (a && a.scope_keys) || [];
+  const scope = scopeKeys.length
+    ? `<details class="mchat-approval-details"><summary>scope 键（${scopeKeys.length}）</summary><code>${scopeKeys.map(esc).join(' · ')}</code></details>`
+    : '';
+  const path = a.path ? `<div class="mchat-approval-meta"><span>目标</span><code>${esc(a.path)}</code></div>` : '';
+  // Defensive filter: the server already drops broad grants, and the card
+  // must never render allow_always even if an older backend sends it.
+  const options = ((a && a.decision_options) || []).filter((k) => k === 'deny' || k === 'allow_once');
+  const eligible = !!(a && a.actionable) && !frozen && state === 'pending';
+  const deny = eligible && options.includes('deny') && !!a.deny && !!a.turn_deny_eligible;
+  const allowOnce = eligible && options.includes('allow_once') && !!a.allow_once && !!a.turn_grant_eligible;
+  const btn = (kind, label, cls, autofocus) =>
+    `<button type="button" class="btn btn-sm ${cls}" data-approval-act="${kind}" data-approval-id="${esc(id)}" data-chat-id="${esc(job.chat_id)}"${busy ? ' disabled' : ''}${autofocus ? ' autofocus' : ''}>${label}</button>`;
+  const buttons = [];
+  // D8: deny first, allow_once second, and the first button carries focus.
+  if (deny) buttons.push(btn('deny', '拒绝', 'btn-danger', true));
+  if (allowOnce) buttons.push(btn('allow_once', '允许一次', 'btn-outline', false));
+  let readOnly = '';
+  if (!buttons.length) {
+    if (state !== 'pending') readOnly = '该审批当前不可重复决策。';
+    else if (frozen) readOnly = '对话已结束等待，卡片只读。';
+    else if (a.association !== 'round') readOnly = '未关联本轮次，不能在这里决策；请去 Muse 处理。';
+    else readOnly = '当前 eligibility 不允许在这里决策；请去 Muse 处理。';
+  }
+  const frozenLine = frozen
+    ? '<p class="mchat-approval-frozen"><b>对话已结束等待，审批仍在 Muse 待处理</b>；卡片已冻结，不会再轮询，也不会自动取消上游审批。</p>'
+    : '';
+  return `<article class="mchat-approval-card" data-approval-id="${esc(id)}">
+    <div class="mchat-approval-head">
+      <div><span class="mchat-approval-source">${esc('Muse 运行时审批（sentinel）')}</span>
+        <span class="badge ${assoc.cls}">${esc(assoc.label)}</span></div>
+      <span class="muted xs">审批过期 ${expiry}</span>
+    </div>
+    <div class="mchat-approval-action">${esc(approvalActionText(a))}</div>
+    <div class="mchat-approval-meta"><span>成员 / 账号</span><code>${esc(museState.chatPeer || '')} · ${esc((job && job.account_id) || '—')}</code></div>
+    ${path}
+    <p class="mchat-approval-notice">你正在代替成员 <b>${esc(museState.chatPeer || '')}</b> 对其 Muse 账号中的审批做决定；该决定会立即生效，并写入审计（actor=admin，无法区分具体操作员）。</p>
+    ${stateLine ? `<p class="mchat-approval-state ${stateLine.tone}">${esc(stateLine.text)}</p>` : ''}
+    ${frozenLine}
+    ${buttons.length ? `<div class="mchat-approval-actions">${buttons.join('')}</div>` : `<p class="muted xs">${esc(readOnly)}</p>`}
+    ${err ? `<p class="alert alert-bad xs mchat-approval-error">${esc(err)}</p>` : ''}
+    <div class="mchat-approval-foot">
+      <details class="mchat-approval-details"><summary>approval_id</summary><code>${esc(id)}</code></details>
+      ${scope}
+      <a href="https://muse.ai" target="_blank" rel="noopener">去 Muse 点</a>
+    </div>
+    <p class="muted xs">对话剩余等待预算见该条消息的状态行；审批过期时间与 job 预算分开计算。</p>
+  </article>`;
+}
+
+export function museChatApprovalsHTML(job) {
+  const list = (job && job.approvals) || [];
+  if (!list.length) return '';
+  return `<section class="mchat-approvals" aria-label="Muse 运行时审批">${list.map((a) => museApprovalCardHTML(a, job)).join('')}</section>`;
+}
+
 // museChatJobHTML renders one job card. It is time-independent on purpose:
 // the countdown and the streamed draft are placeholders that the caller fills
 // in, so the returned markup only changes when the job actually changes.
@@ -889,18 +1032,19 @@ export function museChatJobHTML(job, isNew = false) {
   const draft = !job.reply && job.partial_text
     ? `<div class="alert alert-warn" data-chat-draft="${esc(job.chat_id)}"><svg class="icon"><use href="#i-timer"/></svg><span>已有草稿（未完成，不是最终回复）：<span class="mchat-draft-text"></span></span></div>` : '';
   const peerName = esc(museState.chatPeer);
+  const approvals = museChatApprovalsHTML(job);
   const warnings = (job.warnings || []).length
     ? `<p class="muted xs">注意：${(job.warnings || []).map((x) => ({
       concurrent_user_activity: '期间有其他成员消息，回复归属可能不唯一',
       reply_status_not_completed: '回复状态不是 completed',
-      may_need_native_approval: '回复可能涉及原生审批，请到成员 Muse 逐条处理',
+      may_need_native_approval: '回复可能涉及原生审批；若卡片未出现，请到成员 Muse 逐条处理',
       duplicate_user_text: '窗口内出现重复的用户文本，回复归属可能不唯一',
     })[x] || x).map(esc).join('；')}</p>` : '';
-  if (body || draft || warnings) {
+  if (body || draft || warnings || approvals) {
     html += `<article class="cmd-msg msg-peer${cls}">
       <div class="cmd-msg-bubble">
         <div class="cmd-msg-header"><div class="cmd-msg-author"><b>${peerName}</b></div><div class="cmd-msg-info"><span>${esc(job.updated_at ? fmtTime(job.updated_at) : '')}</span></div></div>
-        ${body}${draft}${warnings}
+        ${body}${draft}${warnings}${approvals}
       </div>
     </article>`;
   }
@@ -922,6 +1066,25 @@ function refreshChatLiveText(stream, jobs, nowSec) {
     const text = (job && job.partial_text) || '';
     const target = el.querySelector('.mchat-draft-text') || el;
     if (target.textContent !== text) target.textContent = text;
+  });
+  stream.querySelectorAll('[data-approval-expires]').forEach((el) => {
+    const expires = Number(el.dataset.approvalExpires || 0);
+    const text = museApprovalCountdown(expires, nowSec);
+    if (el.textContent !== text) el.textContent = text;
+    // Expiry is enforced on the wire and re-checked by the server; this only
+    // stops a cached, already-expired card from offering enabled buttons
+    // between polls.
+    if (museApprovalCardExpired({ request_expires_at_ms: expires }, nowSec * 1000)) {
+      const card = el.closest('.mchat-approval-card');
+      if (card) card.querySelectorAll('button[data-approval-act]').forEach((btn) => { btn.disabled = true; });
+    }
+  });
+  // Busy state is deliberately not part of the job signature: disable the
+  // just-clicked buttons in place instead of forcing a full thread rewrite
+  // that could drop selection/scroll position.
+  stream.querySelectorAll('button[data-approval-act]').forEach((btn) => {
+    const id = btn.dataset.approvalId || '';
+    btn.disabled = !!museState.chatApprovalBusy[id];
   });
 }
 
@@ -965,6 +1128,11 @@ function renderMuseChatHeader() {
   if (send) send.disabled = !ready || !peer || !a || !a.chat_enabled || !!active || museState.chatSending;
   const more = $('mchatDisable');
   if (more) more.disabled = !a;
+  const approval = $('mchatApproval');
+  if (approval) {
+    approval.checked = !!(a && a.approval_enabled);
+    approval.disabled = !a;
+  }
 }
 
 function renderMuseChatList() {
@@ -1006,6 +1174,113 @@ function renderMuseChatList() {
 export function museChatJobsHTML(jobs, prevSeen) {
   const animate = !!(prevSeen && prevSeen.size);
   return (jobs || []).map((j) => museChatJobHTML(j, animate && !prevSeen.has(j.chat_id))).join('');
+}
+
+async function decideChatApproval(chatID, approvalID, decision) {
+  if (decision !== 'deny' && decision !== 'allow_once') return;
+  if (museState.chatApprovalBusy[approvalID]) return;
+  const job = chatThreadJobs().find((j) => j.chat_id === chatID);
+  const a = job && (job.approvals || []).find((x) => x.approval_id === approvalID);
+  if (!a || !a.actionable || a.state !== 'pending' || a.frozen || !CHAT_ACTIVE.has(job.status)) return;
+  if (museApprovalCardExpired(a)) {
+    // The card was cached across its expiry; let the server project the
+    // current state instead of sending a decision that must be rejected.
+    await loadMuseChatThread();
+    return;
+  }
+  const label = decision === 'deny' ? '拒绝' : '允许一次';
+  const ok = await confirmAction({
+    title: `确认${label}这条 Muse 审批？`,
+    body: `你正在代替成员 ${museState.chatPeer} 做决定；该决定会立即生效并写入审计（actor=admin）。` +
+      (decision === 'allow_once' ? '“允许一次”只授予本次动作；长期授权（allow_always）不会出现在这里。' : '拒绝是安全侧操作；若上游已处理，会返回冲突。'),
+    danger: decision === 'allow_once',
+    okText: `确认${label}`,
+  });
+  if (!ok) return;
+  // The confirmation dialog is blocking; the approval may have expired while
+  // it was open. Re-check before marking busy/sending.
+  if (museApprovalCardExpired(a)) {
+    await loadMuseChatThread();
+    return;
+  }
+  museState.chatApprovalBusy[approvalID] = true;
+  delete museState.chatApprovalError[approvalID];
+  refreshApprovalButtons();
+  try {
+    const r = await api(museChatURL(chatID, 'approvals') + '/' + encodeURIComponent(approvalID) + '/decide', {
+      method: 'POST',
+      body: JSON.stringify({ decision }),
+    });
+    const currentJob = chatThreadJobs().find((j) => j.chat_id === chatID);
+    const idx = currentJob ? (currentJob.approvals || []).findIndex((x) => x.approval_id === approvalID) : -1;
+    if (currentJob && idx >= 0) {
+      currentJob.approvals[idx] = r.approval || { ...currentJob.approvals[idx], state: 'submitted', actionable: false, decision };
+    }
+    toast('决策已提交（尚未确认为生效）', 'info', 6000);
+  } catch (err) {
+    const code = err.body?.code || err.message;
+    museState.chatApprovalError[approvalID] = museChatCodeText(code);
+    if (err.status === 409 || err.status === 403 || err.status === 502) {
+      // The card may now be stale (already decided, expired, or eligibility
+      // changed). Re-read the server snapshot instead of guessing.
+      await loadMuseChatThread();
+    }
+  } finally {
+    delete museState.chatApprovalBusy[approvalID];
+    museState.chatSig = '';
+    renderMuseChatMessages();
+  }
+}
+
+function refreshApprovalButtons() {
+  const stream = $('mchatStream');
+  if (!stream) return;
+  stream.querySelectorAll('button[data-approval-act]').forEach((btn) => {
+    const card = btn.closest('.mchat-approval-card');
+    const expires = Number(card?.querySelector('[data-approval-expires]')?.dataset.approvalExpires || 0);
+    btn.disabled = !!museState.chatApprovalBusy[btn.dataset.approvalId || ''] ||
+      museApprovalCardExpired({ request_expires_at_ms: expires });
+  });
+}
+
+function onChatStreamClick(e) {
+  const btn = e.target && e.target.closest ? e.target.closest('button[data-approval-act]') : null;
+  if (!btn || btn.disabled) return;
+  e.preventDefault();
+  decideChatApproval(btn.dataset.chatId || '', btn.dataset.approvalId || '', btn.dataset.approvalAct || '');
+}
+
+export async function toggleApprovalAccessForCurrentPeer() {
+  const box = $('mchatApproval');
+  const a = accountByPeer(museState.chatPeer);
+  if (!box || !a) return;
+  const want = !!box.checked;
+  if (want) {
+    const ok = await confirmAction({
+      title: `允许在控制台代批 ${a.peer_id} 的 Muse 审批？`,
+      body: '该开关只影响 Muse 运行时审批卡片，不等于开通直接对话，也不授权 allow_always。' +
+        '开启后，你仍需逐条看到卡片并手动点拒绝/允许一次；每一条都会写入审计（actor=admin）。',
+      danger: true,
+      okText: '开启代批',
+    });
+    if (!ok) {
+      box.checked = false;
+      return;
+    }
+  }
+  try {
+    const r = await api(museURL(a.id, 'approval-access'), {
+      method: 'POST',
+      body: JSON.stringify({ enabled: want, reason: 'console' }),
+    });
+    a.approval_enabled = !!(r.account && r.account.approval_enabled);
+    toast(want ? `已为 ${a.peer_id} 开启审批代批（默认关，逐条决策）` : `已关闭 ${a.peer_id} 的审批代批`, want ? 'ok' : 'warn', 5000);
+    museState.chatSig = '';
+    await loadMuseChatThread();
+  } catch (err) {
+    box.checked = !want;
+    toast('切换审批代批失败：' + museChatCodeText(err.body?.code || err.message), 'bad', 6000);
+  }
 }
 
 // renderMuseChatMessages is exported for the console test lane, which drives
@@ -1173,6 +1448,8 @@ export async function openMuseChatRoute() {
   }
   museState.chatThread = null;
   museState.chatJob = null;
+  museState.chatApprovalBusy = {};
+  museState.chatApprovalError = {};
   museState.chatPeer = target;
   museState.chatSession = session || '';
   museState.chatError = '';
@@ -1437,6 +1714,10 @@ export function initMuse() {
   if (chatScrim) chatScrim.onclick = () => $('mchatLayout')?.classList.remove('sessions-open');
   const chatRuntime = $('museChatRuntime');
   if (chatRuntime) chatRuntime.onchange = toggleChatRuntime;
+  const chatApproval = $('mchatApproval');
+  if (chatApproval) chatApproval.onchange = toggleApprovalAccessForCurrentPeer;
+  const chatStream = $('mchatStream');
+  if (chatStream) chatStream.addEventListener('click', onChatStreamClick);
   window.addEventListener('hashchange', () => {
     if (currentRoute !== 'muse-chat') return;
     const { peer, session } = parseMuseChatHash();

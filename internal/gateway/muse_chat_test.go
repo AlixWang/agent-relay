@@ -10,6 +10,12 @@ import (
 
 func (f *fixture) enableMuseChat(t *testing.T, baseURL string) *muse.Service {
 	t.Helper()
+	svc, _ := f.enableMuseChatNoise(t, baseURL)
+	return svc
+}
+
+func (f *fixture) enableMuseChatNoise(t *testing.T, baseURL string) (*muse.Service, *musetest.Server) {
+	t.Helper()
 	noise := musetest.New(t)
 	svc, err := muse.New(f.srv.st, muse.Options{
 		BaseURL:             baseURL,
@@ -32,7 +38,7 @@ func (f *fixture) enableMuseChat(t *testing.T, baseURL string) *muse.Service {
 		t.Fatalf("muse.New: %v", err)
 	}
 	f.srv.SetMuse(svc)
-	return svc
+	return svc, noise
 }
 
 func (f *fixture) authorizeMuse(t *testing.T, admin, peer, label string) map[string]any {
@@ -57,10 +63,11 @@ func TestMuseChatAdminRoutesRequireAdmin(t *testing.T) {
 		{"POST", "/admin/muse/chat/settings"},
 		{"GET", "/admin/muse/chat/mc_x"},
 		{"POST", "/admin/muse/chat/mc_x/cancel"},
+		{"POST", "/admin/muse/chat/mc_x/approvals/ap_x/decide"},
 		{"POST", "/admin/muse/accounts/ma_x/chat-access"},
+		{"POST", "/admin/muse/accounts/ma_x/approval-access"},
 		{"GET", "/admin/muse/chat/thread?peer_id=alice"},
 		{"POST", "/admin/muse/chat/probe/approvals"},
-		{"POST", "/admin/muse/chat/probe/decide"},
 	} {
 		if code, _ := f.do(t, tc.method, tc.path, nil, ""); code != 401 {
 			t.Fatalf("%s %s without admin: %d", tc.method, tc.path, code)
@@ -186,28 +193,32 @@ func TestMuseChatAccessAndRuntimeSettings(t *testing.T) {
 	}
 }
 
-func TestMuseChatProbeDefaultsOffAndRejectsAllowAlways(t *testing.T) {
+func TestMuseChatReadOnlyProbeDefaultsOffAndStaysReachable(t *testing.T) {
 	f := newFixture(t)
 	_, srv := newFakeMuseAPI(t)
 	f.enableMuseChat(t, srv.URL)
 	admin := f.adminLogin(t)
 
+	// The read-only P0/P1 diagnostic probe is retained.
 	code, out := f.doAuth(t, "POST", "/admin/muse/chat/probe/approvals",
 		map[string]any{"chat_id": "mc_x"}, admin)
 	if code != 403 || out["code"] != "muse_probe_disabled" {
 		t.Fatalf("probe default off: %d %+v", code, out)
 	}
-	code, out = f.doAuth(t, "POST", "/admin/muse/chat/probe/decide", map[string]any{
-		"chat_id": "mc_x", "probe": true, "approval_id": "ap_1",
-		"decision": "allow_always", "variant": "decision_only",
-	}, admin)
-	if code != 400 || out["code"] != "probe_allow_always_forbidden" {
-		t.Fatalf("allow_always: %d %+v", code, out)
-	}
 	code, out = f.doAuth(t, "POST", "/admin/muse/chat/probe/approvals",
 		map[string]any{"chat_id": "mc_x", "probe": true}, admin)
 	if code != 404 || out["code"] != "unknown_chat" {
 		t.Fatalf("unknown chat: %d %+v", code, out)
+	}
+
+	// The mutating probe route is gone, even for an authenticated admin and
+	// even with probe:true. It must not fall through to any decision path.
+	code, out = f.doAuth(t, "POST", "/admin/muse/chat/probe/decide", map[string]any{
+		"chat_id": "mc_x", "probe": true, "approval_id": "ap_1",
+		"decision": "deny", "variant": "with_id",
+	}, admin)
+	if code != 404 {
+		t.Fatalf("mutating probe route is still reachable: %d %+v", code, out)
 	}
 }
 

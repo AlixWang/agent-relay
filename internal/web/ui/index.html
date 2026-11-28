@@ -743,7 +743,7 @@
             </div>
             <div class="cmd-stream" id="mchatStream"></div>
             <div class="cmd-dock">
-              <div class="mchat-visibility" id="mchatVisibility"><svg class="icon"><use href="#i-eye"/></svg><span>成员本人可见，发送后不可撤回，可能触发 agent 操作。审批请到 Muse 中处理。</span></div>
+              <div class="mchat-visibility" id="mchatVisibility"><svg class="icon"><use href="#i-eye"/></svg><span>成员本人可见，发送后不可撤回，可能触发 agent 操作。该通道不是审批通道；审批卡片只对已开通成员逐条显示。</span></div>
               <p class="alert alert-bad" id="mchatErr" hidden></p>
               <form class="cmd-composer-box" id="mchatForm">
                 <textarea id="mchatText" rows="2" maxlength="4000" aria-label="消息内容" placeholder="输入消息，Enter 换行"></textarea>
@@ -772,6 +772,13 @@
               <input id="mchatSessionInput" maxlength="128" placeholder="留空进入主聊天" autocomplete="off" spellcheck="false">
             </label>
             <button type="button" class="btn btn-outline" id="mchatSessionApply">切换线程</button>
+            <div class="field">
+              <span>Muse 运行时审批代批</span>
+              <label class="switch" title="默认关闭；开启后仍需逐条手动决策">
+                <input type="checkbox" id="mchatApproval"><span></span>允许在控制台代批
+              </label>
+              <p class="muted xs">与“直接对话”开关独立，默认关闭。开启后卡片只提供“拒绝”和“允许一次”，永不提供 allow_always；每条决策都会写入审计（actor=admin，无法区分具体操作员）。不确定时请去 Muse 处理。</p>
+            </div>
             <div class="row-btns"><span class="badge muted" id="mchatRuntime">—</span><a id="mchatRuntimeLink" href="#muse">运行时开关</a></div>
             <div class="modal-foot"><button type="button" class="btn btn-ghost" id="mchatDisable">停用直接对话</button><button type="button" class="btn btn-outline" data-close>关闭</button></div>
           </div>

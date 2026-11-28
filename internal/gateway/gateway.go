@@ -234,10 +234,17 @@ func (s *Server) Handler(web http.Handler) http.Handler {
 	mux.HandleFunc("POST /admin/muse/chat/settings", s.requireAdmin(s.handleAdminMuseChatSettings))
 	mux.HandleFunc("GET /admin/muse/chat/{id}", s.requireAdmin(s.handleAdminMuseChatGet))
 	mux.HandleFunc("POST /admin/muse/chat/{id}/cancel", s.requireAdmin(s.handleAdminMuseChatCancel))
+	mux.HandleFunc("POST /admin/muse/chat/{id}/approvals/{approval_id}/decide", s.requireAdmin(s.handleAdminMuseChatApprovalDecide))
 	mux.HandleFunc("POST /admin/muse/accounts/{id}/chat-access", s.requireAdmin(s.handleAdminMuseChatAccess))
+	mux.HandleFunc("POST /admin/muse/accounts/{id}/approval-access", s.requireAdmin(s.handleAdminMuseApprovalAccess))
 	mux.HandleFunc("GET /admin/muse/chat/thread", s.requireAdmin(s.handleAdminMuseChatThread))
+	// Read-only P0/P1 diagnostic probe (POST only because the probe carries a
+	// JSON body; it issues GET /approvals upstream and decides nothing).
 	mux.HandleFunc("POST /admin/muse/chat/probe/approvals", s.requireAdmin(s.handleAdminMuseChatProbeApprovals))
-	mux.HandleFunc("POST /admin/muse/chat/probe/decide", s.requireAdmin(s.handleAdminMuseChatProbeDecide))
+	// The old mutating POST /admin/muse/chat/probe/decide route was removed:
+	// it bypassed the approval switch, association, deciding audit and
+	// single-flight lock. All decisions now go through the guarded card route
+	// POST /admin/muse/chat/{id}/approvals/{approval_id}/decide.
 
 	// Console command center (§9.5): operator sends, rooms, inbox. The
 	// operator speaks on the normal message path as the reserved "operator"
@@ -1347,7 +1354,19 @@ func (s *Server) handleAdminDeletePeer(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	now := time.Now().Unix()
 	deleteResources := r.URL.Query().Get("delete_resources") == "1"
-	n, err := s.st.DeletePeerWithResourcePolicy(id, now, deleteResources)
+	deletePeer := func() (int64, error) {
+		return s.st.DeletePeerWithResourcePolicy(id, now, deleteResources)
+	}
+	var n int64
+	var err error
+	if s.muse != nil {
+		// Deletion removes muse_accounts, so it must share the approval
+		// dispatch gate with decisions and invalidate the account's jobs and
+		// card snapshots before the request returns.
+		n, err = s.muse.CoordinatePeerDeletion(id, deletePeer)
+	} else {
+		n, err = deletePeer()
+	}
 	if err != nil {
 		if strings.Contains(err.Error(), "unknown peer") {
 			writeErr(w, 404, "unknown peer")

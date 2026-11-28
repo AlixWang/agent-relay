@@ -25,6 +25,11 @@ type Policy struct {
 	// pending permission request stays decidable. <=0 keeps the default.
 	PermissionTTLSecs int64
 	DataDir           string
+	// PeerPruner overrides the direct store peer prune. main wires the Muse
+	// service here so pruning shares the approval dispatch gate with live
+	// decisions; nil keeps the historical store-only behavior (no Muse
+	// service configured). It is never a reason to skip pruning.
+	PeerPruner func(olderThan int64) (int64, error)
 }
 
 // Runner executes retention passes.
@@ -87,7 +92,13 @@ func (r *Runner) RunOnce(now int64) (map[string]int64, error) {
 	}
 	if r.policy.PeerPruneAfterDays > 0 {
 		cutoff := now - int64(r.policy.PeerPruneAfterDays)*86400
-		n, err := r.st.PrunePeers(cutoff)
+		var n int64
+		var err error
+		if r.policy.PeerPruner != nil {
+			n, err = r.policy.PeerPruner(cutoff)
+		} else {
+			n, err = r.st.PrunePeers(cutoff)
+		}
 		if err != nil {
 			return stats, err
 		}

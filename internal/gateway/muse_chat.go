@@ -292,29 +292,3 @@ func (s *Server) handleAdminMuseChatProbeApprovals(w http.ResponseWriter, r *htt
 	}
 	writeProbeResult(w, res)
 }
-
-func (s *Server) handleAdminMuseChatProbeDecide(w http.ResponseWriter, r *http.Request) {
-	if !s.museReady(w) {
-		return
-	}
-	var req struct {
-		ChatID     string `json:"chat_id"`
-		Probe      bool   `json:"probe"`
-		ApprovalID string `json:"approval_id"`
-		Decision   string `json:"decision"`
-		Variant    string `json:"variant"`
-	}
-	if !s.readMuseProbeJSON(w, r, &req) {
-		return
-	}
-	if !req.Probe {
-		writeChatError(w, 403, "muse_probe_disabled", 0, "")
-		return
-	}
-	res, err := s.muse.ProbeDecide(r.Context(), req.ChatID, req.ApprovalID, req.Decision, req.Variant)
-	if err != nil {
-		museProbeError(w, err)
-		return
-	}
-	writeProbeResult(w, res)
-}
