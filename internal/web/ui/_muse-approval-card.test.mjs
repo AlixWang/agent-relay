@@ -49,6 +49,7 @@ assert(html.includes('autofocus'), 'D8: the deny button carries default focus');
 assert(html.includes('你正在代替成员 <b>alice</b>'), 'proxy notice names the member');
 assert(html.includes('https://httpbin.org'), 'network origin is shown');
 assert(!html.includes('/post?'), 'path/query is never rendered');
+assert(!html.includes('POST httpbin.org'), 'free-text display is never rendered');
 assert(html.includes('data-approval-expires="1900000100000"'), 'approval expiry is a patchable placeholder');
 assert(!html.includes('1900000100000s'), 'expiry seconds do not enter the markup');
 assert(html.includes('scope 键（3）'), 'scope keys are collapsible');
@@ -76,6 +77,11 @@ assert(allowOnly.includes('data-approval-act="allow_once"'), 'allow_once eligibl
 assert(!allowOnly.includes('data-approval-act="deny"'), 'turn_deny_eligible=false hides deny');
 const neither = museApprovalCardHTML({ ...base, approval_id: 'ap_none', allow_once: false, deny: false }, job);
 assert(!neither.includes('data-approval-act'), 'both ineligible means no buttons');
+
+// Expired approvals are read-only even if a stale payload still says pending.
+const expired = museApprovalCardHTML({ ...base, approval_id: 'ap_expired', state: 'expired', actionable: false }, job);
+assert(!expired.includes('data-approval-act'), 'expired card has no decision buttons');
+assert(expired.includes('审批已过期'), 'expired card explains the read-only state');
 
 // In-flight submit disables every button without changing the job signature.
 museState.chatApprovalBusy = { ap_1: true };

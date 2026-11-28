@@ -78,17 +78,20 @@ func callApprovalsService(ctx context.Context, sess chatProbeSession, timeout ti
 	return sess.serviceCall(cctx, chatProbeService, http.MethodGet, chatProbeApprovals, nil)
 }
 
-// ProbeDecide runs one P2 step. decision must be deny or allow_once;
-// allow_always is deliberately unreachable. variant selects exactly one of the
-// three documented request-body candidates:
+// probeDecideOnSession is the private wire-level decision helper. It has no
+// chat-id or job lookup: the caller must pass the session it already validated
+// and pinned (DecideApproval does). Keeping it unexported and off the HTTP
+// mux is deliberate — there is no second, less-guarded decision entry point.
+// decision must be deny or allow_once; allow_always is unreachable. variant
+// selects exactly one of the three documented request-body candidates:
 //
 //	with_id       {"approval_id":"...","decision":"..."}
 //	decision_only {"decision":"..."}
 //	empty         {}
 //
-// A 2xx only means the request was accepted. The caller must re-run
-// ProbeApprovals (and watch history) to see whether the decision took effect.
-func (s *Service) ProbeDecide(ctx context.Context, chatID, approvalID, decision, variant string) (*ChatProbeResult, error) {
+// A 2xx only means the request was accepted. The caller must re-run the list
+// (and watch history) to see whether the decision took effect.
+func probeDecideOnSession(ctx context.Context, sess chatProbeSession, approvalID, decision, variant string) (*ChatProbeResult, error) {
 	approvalID = strings.TrimSpace(approvalID)
 	if !chatApprovalIDPattern.MatchString(approvalID) {
 		return nil, admissionErr(400, "invalid_approval_id", 0)
@@ -100,6 +103,9 @@ func (s *Service) ProbeDecide(ctx context.Context, chatID, approvalID, decision,
 		return nil, admissionErr(400, "probe_allow_always_forbidden", 0)
 	default:
 		return nil, admissionErr(400, "invalid_decision", 0)
+	}
+	if sess == nil {
+		return nil, ErrChatNotActive
 	}
 
 	var body []byte
@@ -114,10 +120,6 @@ func (s *Service) ProbeDecide(ctx context.Context, chatID, approvalID, decision,
 		return nil, admissionErr(400, "invalid_probe_variant", 0)
 	}
 
-	sess, err := s.probeSession(chatID)
-	if err != nil {
-		return nil, err
-	}
 	cctx, cancel := context.WithTimeout(ctx, chatProbeTimeout)
 	defer cancel()
 	path := fmt.Sprintf(chatProbeDecidePath, url.PathEscape(approvalID))

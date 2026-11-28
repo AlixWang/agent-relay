@@ -15,11 +15,15 @@ import (
 type fakeChatSession struct {
 	mu sync.Mutex
 
-	historyFn   func(call, limit int, before int64) (*chatHistoryResponse, error)
-	sendFn      func(text string) (chatSendResult, error)
-	cancelFn    func(sessionID string) (chatCancelResult, error)
-	serviceFn   func(service int, verb, path string, body []byte) (*appResponse, error)
-	resolvedSID string
+	historyFn    func(call, limit int, before int64) (*chatHistoryResponse, error)
+	historyCtxFn func(ctx context.Context, call, limit int, before int64) (*chatHistoryResponse, error)
+	sendFn       func(text string) (chatSendResult, error)
+	cancelFn     func(sessionID string) (chatCancelResult, error)
+	serviceFn    func(service int, verb, path string, body []byte) (*appResponse, error)
+	// serviceCtxFn/historyCtxFn are context-aware variants used by the
+	// confirmation-deadline tests; they take precedence when set.
+	serviceCtxFn func(ctx context.Context, service int, verb, path string, body []byte) (*appResponse, error)
+	resolvedSID  string
 
 	historyCalls int
 	sendCalls    int
@@ -36,15 +40,20 @@ type probeCall struct {
 	body    string
 }
 
-func (f *fakeChatSession) History(_ context.Context, _ string, limit int, before int64) (*chatHistoryResponse, error) {
+func (f *fakeChatSession) History(ctx context.Context, _ string, limit int, before int64) (*chatHistoryResponse, error) {
 	f.mu.Lock()
 	f.historyCalls++
 	call := f.historyCalls
+	ctxFn := f.historyCtxFn
+	fn := f.historyFn
 	f.mu.Unlock()
-	if f.historyFn == nil {
+	if ctxFn != nil {
+		return ctxFn(ctx, call, limit, before)
+	}
+	if fn == nil {
 		return &chatHistoryResponse{}, nil
 	}
-	return f.historyFn(call, limit, before)
+	return fn(call, limit, before)
 }
 
 func (f *fakeChatSession) Send(_ context.Context, _, text, _ string) (chatSendResult, error) {
@@ -68,11 +77,15 @@ func (f *fakeChatSession) Cancel(_ context.Context, sessionID string) (chatCance
 	return chatCancelResult{Sent: true, Status: 200}, nil
 }
 
-func (f *fakeChatSession) serviceCall(_ context.Context, service int, verb, path string, body []byte) (*appResponse, error) {
+func (f *fakeChatSession) serviceCall(ctx context.Context, service int, verb, path string, body []byte) (*appResponse, error) {
 	f.mu.Lock()
 	f.serviceCalls = append(f.serviceCalls, probeCall{service: service, verb: verb, path: path, body: string(body)})
+	ctxFn := f.serviceCtxFn
 	fn := f.serviceFn
 	f.mu.Unlock()
+	if ctxFn != nil {
+		return ctxFn(ctx, service, verb, path, body)
+	}
 	if fn != nil {
 		return fn(service, verb, path, body)
 	}

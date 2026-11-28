@@ -47,6 +47,7 @@ const (
 	chatApprovalStateUnconfirmed = "unconfirmed"
 	chatApprovalStateConflict    = "conflict"
 	chatApprovalStateFailed      = "failed"
+	chatApprovalStateExpired     = "expired"
 )
 
 // ChatApprovalView is the console-facing approval card record. It carries only
@@ -56,7 +57,6 @@ type ChatApprovalView struct {
 	Status             string   `json:"status"`
 	State              string   `json:"state"`
 	Method             string   `json:"method,omitempty"`
-	Display            string   `json:"display,omitempty"`
 	Path               string   `json:"path,omitempty"` // scheme://host for network methods only
 	RequestExpiresAtMS int64    `json:"request_expires_at_ms,omitempty"`
 	ScopeKeys          []string `json:"scope_keys"`
@@ -173,7 +173,9 @@ func decodeChatApproval(raw json.RawMessage) (*chatApprovalRecord, error) {
 		return nil, nil
 	}
 	id := approvalString(m["approval_id"])
-	if id == "" {
+	if id == "" || !chatApprovalIDPattern.MatchString(id) {
+		// Treat an out-of-shape id as an unusable record rather than carrying
+		// arbitrary upstream text into the card's approval_id field.
 		return nil, nil
 	}
 	status := strings.ToLower(approvalString(m["status"]))
@@ -191,14 +193,13 @@ func decodeChatApproval(raw json.RawMessage) (*chatApprovalRecord, error) {
 		offered: map[string]bool{},
 	}
 	rec.view.Method = sanitizeApprovalMethod(approvalString(m["method"]))
-	display := m["display"]
-	if display == nil {
-		display = m["display_name"]
-	}
-	rec.view.Display = approvalDisplayLabel(display)
+	// Free-text display/display_name from upstream is deliberately dropped.
+	// It is operator-facing text we cannot verify, and method + network origin
+	// already identify the action without carrying arbitrary upstream prose.
 	rec.view.RequestExpiresAtMS = approvalInt64(m["request_expires_at_ms"])
 	rec.view.Path = approvalNetworkOrigin(m, rec.view.Method)
 	rec.scope = approvalScopeFrom(m)
+	rec.view.ScopeKeys = sortedApprovalKeys(rec.scope.keys)
 
 	opts, hasOpts := parseApprovalDecisionOptions(m["decision_options"])
 	rec.hasOptions = hasOpts
@@ -241,9 +242,6 @@ func mergeChatApproval(dst, src *chatApprovalRecord) {
 	}
 	if dst.view.Method == "" {
 		dst.view.Method = src.view.Method
-	}
-	if dst.view.Display == "" {
-		dst.view.Display = src.view.Display
 	}
 	if dst.view.Path == "" {
 		dst.view.Path = src.view.Path
@@ -302,6 +300,18 @@ func mergeApprovalScope(dst *chatApprovalScope, src chatApprovalScope) {
 	}
 }
 
+// approvalScopeKeyAllowed is the strict allowlist for scope key names that may
+// reach the console. It is an allowlist (not a denylist) because an upstream
+// record may grow new fields carrying command text, paths or explanations.
+func approvalScopeKeyAllowed(key string) bool {
+	for _, allowed := range approvalScopeKeyNames {
+		if key == allowed {
+			return true
+		}
+	}
+	return false
+}
+
 func approvalScopeFrom(m map[string]any) chatApprovalScope {
 	scope := chatApprovalScope{keys: map[string]bool{}}
 	var nested map[string]any
@@ -309,7 +319,9 @@ func approvalScopeFrom(m map[string]any) chatApprovalScope {
 		if mm, ok := raw.(map[string]any); ok {
 			nested = mm
 			for k := range mm {
-				scope.keys[k] = true
+				if approvalScopeKeyAllowed(k) {
+					scope.keys[k] = true
+				}
 			}
 		}
 	}
@@ -345,9 +357,7 @@ func approvalScopeFrom(m map[string]any) chatApprovalScope {
 func sortedApprovalKeys(keys map[string]bool) []string {
 	out := make([]string, 0, len(keys))
 	for k := range keys {
-		switch strings.ToLower(k) {
-		case "", "payload", "observed_command", "cmdline_paths", "reason",
-			"rich_explanation", "path", "body", "content":
+		if !approvalScopeKeyAllowed(k) {
 			continue
 		}
 		out = append(out, k)
@@ -442,34 +452,6 @@ func approvalInt64(raw any) int64 {
 	return 0
 }
 
-func approvalDisplayLabel(raw any) string {
-	switch t := raw.(type) {
-	case string:
-		return sanitizeApprovalLabel(t)
-	case map[string]any:
-		for _, key := range []string{"label", "label_text", "title", "name", "summary", "text"} {
-			if s := approvalString(t[key]); s != "" {
-				return sanitizeApprovalLabel(s)
-			}
-		}
-	}
-	return ""
-}
-
-func sanitizeApprovalLabel(s string) string {
-	s = strings.Map(func(r rune) rune {
-		if r == '\n' || r == '\r' || r == '\t' || r < 0x20 || r == 0x7f {
-			return ' '
-		}
-		return r
-	}, s)
-	s = strings.Join(strings.Fields(s), " ")
-	if n := len([]rune(s)); n > 120 {
-		s = string([]rune(s)[:120])
-	}
-	return s
-}
-
 func sanitizeApprovalMethod(s string) string {
 	s = strings.ToUpper(strings.TrimSpace(s))
 	if n := len(s); n > 40 {
@@ -548,7 +530,17 @@ func associateChatApproval(rec *chatApprovalRecord, job *ChatJob) (string, strin
 	if rec == nil || job == nil {
 		return "unassociated", "no_record"
 	}
-	sid := job.resolvedSessionIDValue()
+	messageIDs, toolIDs, ambiguous := job.approvalRoundSnapshot()
+	return associateApprovalScope(rec, job.resolvedSessionIDValue(), messageIDs, toolIDs, ambiguous)
+}
+
+// associateApprovalScope is the shared association core. DecideApproval passes
+// the session id and round snapshot captured at admission so a reconnect
+// between the list fetch and the decision cannot retarget the approval.
+func associateApprovalScope(rec *chatApprovalRecord, sid string, messageIDs, toolIDs map[string]bool, ambiguous bool) (string, string) {
+	if rec == nil {
+		return "unassociated", "no_record"
+	}
 	if sid == "" {
 		return "unassociated", "session_unresolved"
 	}
@@ -566,7 +558,6 @@ func associateChatApproval(rec *chatApprovalRecord, job *ChatJob) (string, strin
 	if !hasMsg && !hasTool {
 		return "session", "session_only"
 	}
-	messageIDs, toolIDs, ambiguous := job.approvalRoundSnapshot()
 	if ambiguous {
 		return "unassociated", "round_ambiguous"
 	}
@@ -579,7 +570,14 @@ func associateChatApproval(rec *chatApprovalRecord, job *ChatJob) (string, strin
 	return "round", ""
 }
 
-func buildApprovalViews(records []chatApprovalRecord, job *ChatJob) []ChatApprovalView {
+// approvalExpiredAt applies the upstream-supplied absolute expiry. A missing
+// timestamp is not treated as expired; the upstream status remains the only
+// source of truth in that case.
+func approvalExpiredAt(v *ChatApprovalView, now time.Time) bool {
+	return v != nil && v.RequestExpiresAtMS > 0 && now.UnixMilli() >= v.RequestExpiresAtMS
+}
+
+func buildApprovalViews(records []chatApprovalRecord, job *ChatJob, now time.Time) []ChatApprovalView {
 	out := make([]ChatApprovalView, 0, len(records))
 	for i := range records {
 		rec := &records[i]
@@ -591,9 +589,16 @@ func buildApprovalViews(records []chatApprovalRecord, job *ChatJob) []ChatApprov
 		v.Association = assoc
 		v.AssociationReason = reason
 		// A record without an explicit pending status is not decisible: the
-		// missing field degrades to read-only instead of guessing.
+		// missing field degrades to read-only instead of guessing. An expired
+		// timestamp is likewise projected as a read-only expired card even
+		// while the upstream list still says pending.
 		pending := v.State == chatApprovalStatePending
-		v.Actionable = pending && assoc == "round" && (v.AllowOnce || v.Deny)
+		if pending && approvalExpiredAt(&v, now) {
+			v.State = chatApprovalStateExpired
+			v.Actionable = false
+		} else {
+			v.Actionable = pending && assoc == "round" && (v.AllowOnce || v.Deny)
+		}
 		if v.ScopeKeys == nil {
 			v.ScopeKeys = []string{}
 		}
@@ -677,7 +682,11 @@ func (s *Service) maybePollApprovals(ctx context.Context, sess chatSession, job 
 	if !p.begin(now) {
 		return
 	}
-	go s.pollApprovals(ctx, sess, job, p)
+	s.approvalPolls.Add(1)
+	go func() {
+		defer s.approvalPolls.Done()
+		s.pollApprovals(ctx, sess, job, p)
+	}()
 }
 
 func (s *Service) pollApprovals(ctx context.Context, sess chatSession, job *ChatJob, p *chatApprovalPoller) {
@@ -695,6 +704,12 @@ func (s *Service) pollApprovals(ctx context.Context, sess chatSession, job *Chat
 	if err != nil {
 		return
 	}
+	// Publication is coordinated with revocation: taking the read side here
+	// means a switch change (write side) cannot clear the snapshot between the
+	// enabled check and setApprovals, and a switch already off never publishes
+	// the fetched list.
+	s.approvalGate.RLock()
+	defer s.approvalGate.RUnlock()
 	if job.statusValue() != ChatStatusWaiting || job.cancelRequested() {
 		return
 	}
@@ -703,7 +718,7 @@ func (s *Service) pollApprovals(ctx context.Context, sess chatSession, job *Chat
 		ok = true
 		return
 	}
-	job.setApprovals(buildApprovalViews(records, job))
+	job.setApprovals(buildApprovalViews(records, job, s.now()))
 	ok = true
 }
 
@@ -716,8 +731,18 @@ func (s *Service) chatApprovalEnabled(accountID string) bool {
 }
 
 func (s *Service) fetchChatApprovalRecords(ctx context.Context, job *ChatJob) ([]chatApprovalRecord, error) {
+	return s.fetchChatApprovalRecordsWithin(ctx, job, chatApprovalPollTimeout)
+}
+
+// fetchChatApprovalRecordsWithin bounds one list request by timeout. The
+// confirmation loop passes the remaining window so a slow list call cannot
+// stretch the 30s confirmation past its deadline.
+func (s *Service) fetchChatApprovalRecordsWithin(ctx context.Context, job *ChatJob, timeout time.Duration) ([]chatApprovalRecord, error) {
 	if job == nil {
 		return nil, ErrChatNotFound
+	}
+	if timeout <= 0 {
+		return nil, context.DeadlineExceeded
 	}
 	sess := job.currentSession()
 	if sess == nil {
@@ -727,7 +752,17 @@ func (s *Service) fetchChatApprovalRecords(ctx context.Context, job *ChatJob) ([
 	if !ok {
 		return nil, ErrChatNotActive
 	}
-	resp, err := callApprovalsService(ctx, probe, chatApprovalPollTimeout)
+	return fetchApprovalRecordsOn(ctx, probe, timeout)
+}
+
+func fetchApprovalRecordsOn(ctx context.Context, probe chatProbeSession, timeout time.Duration) ([]chatApprovalRecord, error) {
+	if probe == nil {
+		return nil, ErrChatNotActive
+	}
+	if timeout <= 0 {
+		return nil, context.DeadlineExceeded
+	}
+	resp, err := callApprovalsService(ctx, probe, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -745,11 +780,30 @@ func responseStatus(resp *appResponse) int {
 }
 
 func (s *Service) refreshApprovalsForJob(ctx context.Context, job *ChatJob, overrideID, overrideState string) {
+	if job == nil {
+		return
+	}
+	// Do not fetch for display once the switch is off, and never publish a
+	// list fetched before a revocation. Both checks run under the approval
+	// gate, which revocation takes for writing.
+	if !s.chatApprovalEnabled(job.AccountID) {
+		job.clearApprovals()
+		return
+	}
 	records, err := s.fetchChatApprovalRecords(ctx, job)
 	if err != nil {
 		return
 	}
-	views := buildApprovalViews(records, job)
+	s.approvalGate.RLock()
+	defer s.approvalGate.RUnlock()
+	if !s.chatApprovalEnabled(job.AccountID) {
+		job.clearApprovals()
+		return
+	}
+	if job.statusValue() != ChatStatusWaiting || job.cancelRequested() {
+		return
+	}
+	views := buildApprovalViews(records, job, s.now())
 	if overrideID != "" {
 		for i := range views {
 			if views[i].ApprovalID == overrideID {
@@ -762,10 +816,90 @@ func (s *Service) refreshApprovalsForJob(ctx context.Context, job *ChatJob, over
 	job.setApprovals(views)
 }
 
+// chatApprovalTarget pins the session, resolved session id and round ids
+// validated at admission. DecideApproval uses the same target for the list
+// fetch and the upstream decide call, so a reconnect or job transition cannot
+// switch the session between those two calls.
+type chatApprovalTarget struct {
+	job        *ChatJob
+	sess       chatSession
+	probe      chatProbeSession
+	sid        string
+	messageIDs map[string]bool
+	toolIDs    map[string]bool
+	ambiguous  bool
+}
+
+func (t *chatApprovalTarget) association(rec *chatApprovalRecord) (string, string) {
+	if t == nil {
+		return "unassociated", "no_record"
+	}
+	return associateApprovalScope(rec, t.sid, t.messageIDs, t.toolIDs, t.ambiguous)
+}
+
+// current reports whether the job still points at the pinned session and is
+// still in its waiting window. Callers hold approvalGate for reading.
+func (t *chatApprovalTarget) current() (bool, string) {
+	if t == nil || t.job == nil {
+		return false, "chat_not_active"
+	}
+	t.job.mu.Lock()
+	defer t.job.mu.Unlock()
+	if isChatTerminal(t.job.Status) || t.job.Canceled || t.job.session != t.sess {
+		return false, "chat_not_active"
+	}
+	if t.job.Status != ChatStatusWaiting {
+		return false, "chat_not_waiting"
+	}
+	if t.job.resolvedSessionIDLocked() != t.sid {
+		return false, "chat_not_active"
+	}
+	return true, ""
+}
+
+// activeWaitingApprovalTarget admits a decision only while the job is in the
+// waiting window. Preparing/sending/confirming jobs are active but their
+// approval window has not opened (or has already closed), so they must not be
+// decisible from the console.
+func (s *Service) activeWaitingApprovalTarget(chatID string) (*chatApprovalTarget, error) {
+	s.chatMu.Lock()
+	job := s.chatJobs[strings.TrimSpace(chatID)]
+	s.chatMu.Unlock()
+	if job == nil {
+		return nil, ErrChatNotFound
+	}
+	job.mu.Lock()
+	status := job.Status
+	canceled := job.Canceled
+	sess := job.session
+	sid := job.resolvedSessionIDLocked()
+	messageIDs, toolIDs, ambiguous := job.approvalRoundSnapshotLocked()
+	job.mu.Unlock()
+	if isChatTerminal(status) || canceled || sess == nil {
+		return nil, ErrChatNotActive
+	}
+	if status != ChatStatusWaiting {
+		return nil, admissionErr(409, "chat_not_waiting", 0)
+	}
+	probe, ok := sess.(chatProbeSession)
+	if !ok {
+		return nil, ErrChatNotActive
+	}
+	return &chatApprovalTarget{
+		job: job, sess: sess, probe: probe, sid: sid,
+		messageIDs: messageIDs, toolIDs: toolIDs, ambiguous: ambiguous,
+	}, nil
+}
+
 // DecideApproval is the single decision entry point. Validation order matters:
 // malformed ids/decisions are rejected before any upstream call; account/job
 // state is then checked; the approval is re-fetched and re-associated (TOCTOU);
 // the deciding audit is written fail-closed; only then is sentinel called.
+//
+// The final gate check, deciding audit and upstream call run under the read
+// side of approvalGate. SetApprovalAccess and every identity change take the
+// write side, so a revoke or peer rebind either completes before this decision
+// is admitted or waits until its upstream call has returned.
 func (s *Service) DecideApproval(ctx context.Context, chatID, approvalID, decision string) (*ChatApprovalDecisionResult, error) {
 	if s == nil {
 		return nil, admissionErr(503, "muse_chat_disabled", 0)
@@ -782,17 +916,19 @@ func (s *Service) DecideApproval(ctx context.Context, chatID, approvalID, decisi
 	switch decision {
 	case ChatProbeDecisionDeny, ChatProbeDecisionAllowOnce:
 	case "allow_always":
-		// Same service-layer guardrail as ProbeDecide: long-lived grants are
-		// unreachable from the console, not merely hidden in the UI.
+		// Same service-layer guardrail as the private decide helper:
+		// long-lived grants are unreachable from the console, not merely
+		// hidden in the UI.
 		return nil, admissionErr(400, "allow_always_forbidden", 0)
 	default:
 		return nil, admissionErr(400, "invalid_decision", 0)
 	}
 
-	job, err := s.activeChatJobForApproval(chatID)
+	target, err := s.activeWaitingApprovalTarget(chatID)
 	if err != nil {
 		return nil, err
 	}
+	job := target.job
 	account, aerr := s.st.GetMuseAccount(job.AccountID)
 	if aerr != nil {
 		return nil, &ChatAdmissionError{Status: 500, Code: "muse_store_error"}
@@ -824,7 +960,9 @@ func (s *Service) DecideApproval(ctx context.Context, chatID, approvalID, decisi
 		s.approvalMu.Unlock()
 	}()
 
-	records, ferr := s.fetchChatApprovalRecords(ctx, job)
+	// Use the pinned session, not job.currentSession(): a reconnect during the
+	// list fetch must not silently retarget the decide request.
+	records, ferr := fetchApprovalRecordsOn(ctx, target.probe, chatApprovalPollTimeout)
 	if ferr != nil {
 		if errors.Is(ferr, ErrChatNotActive) || errors.Is(ferr, ErrChatNotFound) {
 			return nil, ErrChatNotActive
@@ -841,7 +979,7 @@ func (s *Service) DecideApproval(ctx context.Context, chatID, approvalID, decisi
 	if rec == nil || rec.view.State != chatApprovalStatePending {
 		return nil, admissionErr(409, "approval_not_pending", 0)
 	}
-	assoc, _ := associateChatApproval(rec, job)
+	assoc, _ := target.association(rec)
 	if assoc != "round" {
 		return nil, admissionErr(403, "approval_unassociated", 0)
 	}
@@ -855,10 +993,38 @@ func (s *Service) DecideApproval(ctx context.Context, chatID, approvalID, decisi
 			return nil, admissionErr(403, "decision_not_allowed", 0)
 		}
 	}
-	// Re-check the switch after the TOCTOU re-fetch: an operator may have
-	// turned it off while the list request was in flight.
+	// An expired approval is shown (and returned) as a read-only expired
+	// state; it may still be pending upstream, but this console must not send
+	// a decision for it.
+	if approvalExpiredAt(&rec.view, s.now()) {
+		job.markApprovalExpired(rec, assoc)
+		return nil, admissionErr(409, "approval_expired", 0)
+	}
+
+	s.approvalGate.RLock()
+	gateHeld := true
+	releaseGate := func() {
+		if gateHeld {
+			s.approvalGate.RUnlock()
+			gateHeld = false
+		}
+	}
+	defer releaseGate()
+
+	// Final gate: re-read the switch, re-check that the job is still waiting
+	// on the pinned session, and re-check expiry immediately before dispatch.
 	if !s.chatApprovalEnabled(job.AccountID) {
 		return nil, admissionErr(403, "muse_approval_access_required", 0)
+	}
+	if current, code := target.current(); !current {
+		if code == "chat_not_waiting" {
+			return nil, admissionErr(409, code, 0)
+		}
+		return nil, ErrChatNotActive
+	}
+	if approvalExpiredAt(&rec.view, s.now()) {
+		job.markApprovalExpired(rec, assoc)
+		return nil, admissionErr(409, "approval_expired", 0)
 	}
 
 	now := s.now().Unix()
@@ -871,7 +1037,7 @@ func (s *Service) DecideApproval(ctx context.Context, chatID, approvalID, decisi
 		return nil, admissionErr(503, "muse_audit_unavailable", 0)
 	}
 
-	res, derr := s.ProbeDecide(ctx, chatID, approvalID, decision, ChatProbeVariantWithID)
+	res, derr := probeDecideOnSession(ctx, target.probe, approvalID, decision, ChatProbeVariantWithID)
 	result := "transport"
 	upstreamStatus := 0
 	if res != nil {
@@ -903,9 +1069,10 @@ func (s *Service) DecideApproval(ctx context.Context, chatID, approvalID, decisi
 		// poller had not yet stored its first snapshot.
 		view := rec.view
 		view.Association = assoc
-		view.Actionable = assoc == "round" && (view.AllowOnce || view.Deny)
+		view.Actionable = false
 		job.upsertApprovalView(view)
 		job.updateApprovalState(approvalID, chatApprovalStateSubmitted, decision, false, "")
+		releaseGate()
 		s.startApprovalConfirmer(job, approvalID, decision)
 		return &ChatApprovalDecisionResult{
 			State: chatApprovalStateSubmitted, UpstreamStatus: upstreamStatus,
@@ -913,29 +1080,15 @@ func (s *Service) DecideApproval(ctx context.Context, chatID, approvalID, decisi
 		}, nil
 	case upstreamStatus == http.StatusConflict:
 		job.updateApprovalState(approvalID, chatApprovalStateConflict, decision, false, "")
+		// Refresh outside the read side; refreshApprovalsForJob takes it again
+		// for its own enabled check and publication.
+		releaseGate()
 		s.refreshApprovalsForJob(ctx, job, approvalID, chatApprovalStateConflict)
 		return nil, admissionErr(409, "approval_conflict", 0)
 	default:
 		job.updateApprovalState(approvalID, chatApprovalStateFailed, decision, false, "")
 		return nil, admissionErr(502, "muse_approval_failed", 0)
 	}
-}
-
-func (s *Service) activeChatJobForApproval(chatID string) (*ChatJob, error) {
-	s.chatMu.Lock()
-	job := s.chatJobs[chatID]
-	s.chatMu.Unlock()
-	if job == nil {
-		return nil, ErrChatNotFound
-	}
-	job.mu.Lock()
-	terminal := isChatTerminal(job.Status)
-	sess := job.session
-	job.mu.Unlock()
-	if terminal || sess == nil {
-		return nil, ErrChatNotActive
-	}
-	return job, nil
 }
 
 func approvalResultClass(status int) string {
@@ -955,7 +1108,11 @@ func (s *Service) startApprovalConfirmer(job *ChatJob, approvalID, decision stri
 	if job == nil {
 		return
 	}
-	go s.confirmApprovalDecision(job, approvalID, decision, job.LastSeqValue())
+	s.approvalConfirms.Add(1)
+	go func() {
+		defer s.approvalConfirms.Done()
+		s.confirmApprovalDecision(job, approvalID, decision, job.LastSeqValue())
+	}()
 }
 
 // confirmApprovalDecision re-reads the approval state and history for up to the
@@ -967,8 +1124,11 @@ func (s *Service) confirmApprovalDecision(job *ChatJob, approvalID, decision str
 	statusChanged := false
 	continued := "unknown"
 	for {
+		// A terminal job freezes the card at its last known state. Returning
+		// without the final write is required: an unconditional unconfirmed
+		// write here would overwrite submitted/confirmed after the job ended.
 		if isChatTerminal(job.statusValue()) {
-			break
+			return
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
@@ -981,10 +1141,26 @@ func (s *Service) confirmApprovalDecision(job *ChatJob, approvalID, decision str
 		timer := time.NewTimer(wait)
 		<-timer.C
 		if isChatTerminal(job.statusValue()) {
-			// Freeze at the last known state; the console must not poll again.
+			return
+		}
+		// Revocation stops confirmation reads as well as list publication.
+		if !s.chatApprovalEnabled(job.AccountID) {
+			return
+		}
+		remaining = time.Until(deadline)
+		if remaining <= 0 {
 			break
 		}
-		if records, err := s.fetchChatApprovalRecords(context.Background(), job); err == nil {
+		// Bound this list request by the remaining window, not by the fixed
+		// poll timeout: a slow request must not push the loop past 30s.
+		fetchTimeout := chatApprovalPollTimeout
+		if remaining < fetchTimeout {
+			fetchTimeout = remaining
+		}
+		rctx, cancel := context.WithDeadline(context.Background(), deadline)
+		records, err := s.fetchChatApprovalRecordsWithin(rctx, job, fetchTimeout)
+		cancel()
+		if err == nil {
 			found := false
 			for i := range records {
 				if records[i].view.ApprovalID == approvalID {
@@ -1000,7 +1176,17 @@ func (s *Service) confirmApprovalDecision(job *ChatJob, approvalID, decision str
 				statusChanged = true
 			}
 		}
-		continued = s.approvalAgentContinued(job, baseSeq)
+		if time.Now().After(deadline) {
+			break
+		}
+		// A revocation during the list request also stops the history read.
+		if !s.chatApprovalEnabled(job.AccountID) {
+			return
+		}
+		continued = s.approvalAgentContinued(job, baseSeq, deadline)
+		if time.Now().After(deadline) {
+			break
+		}
 		if statusChanged && continued == "yes" {
 			break
 		}
@@ -1009,10 +1195,18 @@ func (s *Service) confirmApprovalDecision(job *ChatJob, approvalID, decision str
 	if statusChanged && continued == "yes" {
 		state = chatApprovalStateConfirmed
 	}
-	job.updateApprovalState(approvalID, state, decision, statusChanged, continued)
+	// Publication is coordinated with revocation, and terminal check + write
+	// are one atomic operation under the job lock.
+	s.approvalGate.RLock()
+	defer s.approvalGate.RUnlock()
+	if !s.chatApprovalEnabled(job.AccountID) {
+		job.clearApprovals()
+		return
+	}
+	job.finalizeApprovalState(approvalID, state, decision, statusChanged, continued)
 }
 
-func (s *Service) approvalAgentContinued(job *ChatJob, baseSeq int64) string {
+func (s *Service) approvalAgentContinued(job *ChatJob, baseSeq int64, deadline time.Time) string {
 	if job == nil {
 		return "unknown"
 	}
@@ -1023,7 +1217,15 @@ func (s *Service) approvalAgentContinued(job *ChatJob, baseSeq int64) string {
 	if sess == nil {
 		return "unknown"
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), chatApprovalPollTimeout)
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return "unknown"
+	}
+	timeout := chatApprovalPollTimeout
+	if remaining < timeout {
+		timeout = remaining
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	hist, err := sess.History(ctx, job.SessionID, 20, 0)
 	if err != nil {
@@ -1043,6 +1245,11 @@ func (s *Service) approvalAgentContinued(job *ChatJob, baseSeq int64) string {
 // SetApprovalAccess flips the per-member approval switch (D6). Enabling needs
 // the same deploy/identity preconditions as chat access; disabling is always
 // allowed and immediately clears any card snapshot for that account.
+//
+// It takes opMu so the read-modify-write cannot race a whole-row
+// SaveMuseAccount (keepalive, reauthorize, update, chat preparation), and the
+// approval gate's write side so a decision already in its final check +
+// dispatch either completes first or observes the new value.
 func (s *Service) SetApprovalAccess(accountID string, enabled bool, reason, actor string) (*Account, error) {
 	if s == nil {
 		return nil, admissionErr(503, "muse_chat_disabled", 0)
@@ -1051,6 +1258,8 @@ func (s *Service) SetApprovalAccess(accountID string, enabled bool, reason, acto
 	if actor == "" {
 		actor = "admin"
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	a, err := s.st.GetMuseAccount(accountID)
 	if err != nil {
 		return nil, err
@@ -1081,17 +1290,30 @@ func (s *Service) SetApprovalAccess(accountID string, enabled bool, reason, acto
 	}
 	detail := fmt.Sprintf("account=%s peer=%s by=%s reason=%s source=console",
 		chatAuditValue(a.ID), chatAuditValue(a.PeerID), chatAuditValue(actor), chatAuditValue(reason))
-	if err := s.st.SetMuseApprovalAccess(a.ID, enabled, actor, action,
-		truncate(detail, chatAuditDetail), now); err != nil {
+	s.approvalGate.Lock()
+	err = s.st.SetMuseApprovalAccess(a.ID, enabled, actor, action,
+		truncate(detail, chatAuditDetail), now)
+	if err == nil && !enabled {
+		s.clearApprovalsForAccountLocked(a.ID)
+	}
+	s.approvalGate.Unlock()
+	if err != nil {
 		return nil, err
 	}
-	if !enabled {
-		s.clearApprovalsForAccount(a.ID)
+	updated, gerr := s.st.GetMuseAccount(a.ID)
+	if gerr != nil {
+		return nil, gerr
 	}
-	return s.Get(a.ID)
+	if updated == nil {
+		return nil, ErrNotFound
+	}
+	return s.toAccount(updated), nil
 }
 
-func (s *Service) clearApprovalsForAccount(accountID string) {
+// clearApprovalsForAccountLocked clears snapshots for one account. The caller
+// must hold approvalGate for writing: that is what prevents an in-flight
+// poller/confirmer from republishing a fetched list after revocation.
+func (s *Service) clearApprovalsForAccountLocked(accountID string) {
 	s.chatMu.Lock()
 	jobs := make([]*ChatJob, 0, 4)
 	for _, job := range s.chatJobs {
@@ -1125,16 +1347,17 @@ func (j *ChatJob) setResolvedSessionID(sid string) {
 	j.mu.Unlock()
 }
 
-func (j *ChatJob) resolvedSessionIDValue() string {
-	j.mu.Lock()
-	defer j.mu.Unlock()
+func (j *ChatJob) resolvedSessionIDLocked() string {
 	if j.resolvedSID != "" {
 		return j.resolvedSID
 	}
-	if j.SessionID != "" {
-		return j.SessionID
-	}
-	return ""
+	return j.SessionID
+}
+
+func (j *ChatJob) resolvedSessionIDValue() string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.resolvedSessionIDLocked()
 }
 
 func (j *ChatJob) setUserMessageID(id string) {
@@ -1193,6 +1416,10 @@ func addApprovalID(set map[string]bool, id string) {
 func (j *ChatJob) approvalRoundSnapshot() (map[string]bool, map[string]bool, bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	return j.approvalRoundSnapshotLocked()
+}
+
+func (j *ChatJob) approvalRoundSnapshotLocked() (map[string]bool, map[string]bool, bool) {
 	msg := make(map[string]bool, len(j.roundMessageIDs)+1)
 	for k := range j.roundMessageIDs {
 		msg[k] = true
@@ -1272,6 +1499,20 @@ func (j *ChatJob) approvalViewsLocked() []ChatApprovalView {
 	return out
 }
 
+// markApprovalExpired publishes the read-only expired projection so a
+// decision rejected for expiry leaves a visible, non-actionable card instead
+// of waiting for the next poll.
+func (j *ChatJob) markApprovalExpired(rec *chatApprovalRecord, association string) {
+	if rec == nil {
+		return
+	}
+	v := rec.view
+	v.State = chatApprovalStateExpired
+	v.Association = association
+	v.Actionable = false
+	j.upsertApprovalView(v)
+}
+
 func (j *ChatJob) upsertApprovalView(v ChatApprovalView) {
 	if v.ApprovalID == "" {
 		return
@@ -1304,6 +1545,24 @@ func (j *ChatJob) upsertApprovalView(v ChatApprovalView) {
 func (j *ChatJob) updateApprovalState(approvalID, state, decision string, statusChanged bool, continued string) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	j.updateApprovalStateLocked(approvalID, state, decision, statusChanged, continued)
+}
+
+// finalizeApprovalState publishes the confirmation result only if the job is
+// still nonterminal. The terminal check and the write share one job-lock
+// critical section, so a job finishing at the same instant cannot have its
+// frozen card overwritten with unconfirmed.
+func (j *ChatJob) finalizeApprovalState(approvalID, state, decision string, statusChanged bool, continued string) bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if isChatTerminal(j.Status) || j.Canceled {
+		return false
+	}
+	j.updateApprovalStateLocked(approvalID, state, decision, statusChanged, continued)
+	return true
+}
+
+func (j *ChatJob) updateApprovalStateLocked(approvalID, state, decision string, statusChanged bool, continued string) {
 	for i := range j.approvals {
 		if j.approvals[i].ApprovalID != approvalID {
 			continue

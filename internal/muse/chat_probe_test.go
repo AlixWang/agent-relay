@@ -35,18 +35,10 @@ func TestChatProbeApprovalsReusesJobSessionAndService(t *testing.T) {
 }
 
 func TestChatProbeDecideVariantsAndGuardrails(t *testing.T) {
-	env := newChatTestEnv(t)
-	sess := &fakeChatSession{historyFn: func(call, _ int, _ int64) (*chatHistoryResponse, error) {
-		if call == 1 {
-			return &chatHistoryResponse{ChatEvents: []chatEvent{chatAssistantEvent(10, "old", "completed")}}, nil
-		}
-		return &chatHistoryResponse{ChatEvents: []chatEvent{
-			chatAssistantEvent(10, "old", "completed"), chatUserEvent(11, "hello muse"),
-		}}, nil
-	}}
-	view := env.start(t, &fakeChatGateway{sessions: []*fakeChatSession{sess}}, ChatStartRequest{})
-	waitChatStatus(t, env.svc, view.ChatID, ChatStatusWaiting)
-
+	// The wire-level decide helper is private and session-scoped: it is not an
+	// externally reachable entry point (the old POST /probe/decide route and
+	// the exported ProbeDecide method were removed).
+	sess := &fakeChatSession{}
 	cases := []struct {
 		variant string
 		want    string
@@ -60,7 +52,7 @@ func TestChatProbeDecideVariantsAndGuardrails(t *testing.T) {
 		if i > 0 {
 			decision = ChatProbeDecisionAllowOnce
 		}
-		res, err := env.svc.ProbeDecide(context.Background(), view.ChatID, "ap_1", decision, tc.variant)
+		res, err := probeDecideOnSession(context.Background(), sess, "ap_1", decision, tc.variant)
 		if err != nil {
 			t.Fatalf("%s: %v", tc.variant, err)
 		}
@@ -81,7 +73,7 @@ func TestChatProbeDecideVariantsAndGuardrails(t *testing.T) {
 		}
 	}
 
-	if _, err := env.svc.ProbeDecide(context.Background(), view.ChatID, "ap_1", "allow_always", ChatProbeVariantDecisionOnly); err == nil {
+	if _, err := probeDecideOnSession(context.Background(), sess, "ap_1", "allow_always", ChatProbeVariantDecisionOnly); err == nil {
 		t.Fatal("allow_always was accepted")
 	} else {
 		var ce *ChatAdmissionError
@@ -89,16 +81,33 @@ func TestChatProbeDecideVariantsAndGuardrails(t *testing.T) {
 			t.Fatalf("allow_always error: %v", err)
 		}
 	}
-	if _, err := env.svc.ProbeDecide(context.Background(), view.ChatID, "ap_1", "deny", "bogus"); err == nil {
+	if _, err := probeDecideOnSession(context.Background(), sess, "ap_1", "deny", "bogus"); err == nil {
 		t.Fatal("unknown variant accepted")
 	}
-	if _, err := env.svc.ProbeDecide(context.Background(), view.ChatID, "bad/id", "deny", ChatProbeVariantEmpty); err == nil {
+	if _, err := probeDecideOnSession(context.Background(), sess, "bad/id", "deny", ChatProbeVariantEmpty); err == nil {
 		t.Fatal("bad approval id accepted")
 	}
+	if _, err := probeDecideOnSession(context.Background(), nil, "ap_1", "deny", ChatProbeVariantEmpty); !errors.Is(err, ErrChatNotActive) {
+		t.Fatalf("nil session: %v", err)
+	}
+}
+
+func TestChatProbeApprovalsMissingAndTerminalJob(t *testing.T) {
+	env := newChatTestEnv(t)
+	sess := &fakeChatSession{historyFn: func(call, _ int, _ int64) (*chatHistoryResponse, error) {
+		if call == 1 {
+			return &chatHistoryResponse{ChatEvents: []chatEvent{chatAssistantEvent(10, "old", "completed")}}, nil
+		}
+		return &chatHistoryResponse{ChatEvents: []chatEvent{
+			chatAssistantEvent(10, "old", "completed"), chatUserEvent(11, "hello muse"),
+		}}, nil
+	}}
+	view := env.start(t, &fakeChatGateway{sessions: []*fakeChatSession{sess}}, ChatStartRequest{})
+	waitChatStatus(t, env.svc, view.ChatID, ChatStatusWaiting)
+
 	if _, err := env.svc.ProbeApprovals(context.Background(), "mc_missing"); !errors.Is(err, ErrChatNotFound) {
 		t.Fatalf("missing job: %v", err)
 	}
-
 	if _, err := env.svc.CancelChat(context.Background(), view.ChatID, "admin"); err != nil {
 		t.Fatalf("cancel: %v", err)
 	}

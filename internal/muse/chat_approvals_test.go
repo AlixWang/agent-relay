@@ -69,6 +69,10 @@ func testApprovalJob() *ChatJob {
 	}
 }
 
+func testApprovalNow() time.Time {
+	return time.Unix(1_900_000_000, 0)
+}
+
 func waitApprovalView(t *testing.T, svc *Service, chatID, approvalID string) *ChatApprovalView {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -97,7 +101,8 @@ func TestChatApprovalParseSafeProjectionAndOptionShapes(t *testing.T) {
 		},
 		"request_expires_at_ms": float64(1_900_000_100_000),
 		"scope": map[string]any{"session_scope_id": "sid_main", "thread_id": "sid_main",
-			"message_id": "user-11", "tool_call_id": "tool-1"},
+			"message_id": "user-11", "tool_call_id": "tool-1",
+			"observed_command": "curl secret", "weird_key": "unexpected"},
 		"payload": map[string]any{"body": "never-show"},
 	}
 	full := map[string]any{
@@ -117,12 +122,12 @@ func TestChatApprovalParseSafeProjectionAndOptionShapes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	views := buildApprovalViews(records, testApprovalJob())
+	views := buildApprovalViews(records, testApprovalJob(), testApprovalNow())
 	if len(views) != 1 {
 		t.Fatalf("views: %+v", views)
 	}
 	v := views[0]
-	if v.Method != "POST" || v.Path != "https://httpbin.org" || v.Display != "POST httpbin.org" {
+	if v.Method != "POST" || v.Path != "https://httpbin.org" {
 		t.Fatalf("projection: %+v", v)
 	}
 	if strings.Join(v.DecisionOptions, ",") != "deny,allow_once" {
@@ -131,8 +136,11 @@ func TestChatApprovalParseSafeProjectionAndOptionShapes(t *testing.T) {
 	if !v.AllowOnce || !v.Deny || !v.Actionable || v.Association != "round" {
 		t.Fatalf("eligible round view: %+v", v)
 	}
+	if got := strings.Join(v.ScopeKeys, ","); got != "message_id,session_scope_id,thread_id,tool_call_id" {
+		t.Fatalf("scope keys must use the strict allowlist: %q", got)
+	}
 	raw, _ := json.Marshal(v)
-	for _, forbidden := range []string{"never-show", "curl secret", "/post", "payload", "observed_command", "rich_explanation"} {
+	for _, forbidden := range []string{"never-show", "curl secret", "/post", "payload", "observed_command", "rich_explanation", "label_text", "POST httpbin.org", "weird_key", "unexpected"} {
 		if strings.Contains(string(raw), forbidden) {
 			t.Fatalf("view leaked %q: %s", forbidden, raw)
 		}
@@ -145,7 +153,7 @@ func TestChatApprovalParseSafeProjectionAndOptionShapes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse allow_always: %v", err)
 	}
-	views = buildApprovalViews(records, testApprovalJob())
+	views = buildApprovalViews(records, testApprovalJob(), testApprovalNow())
 	if len(views) != 1 || len(views[0].DecisionOptions) != 0 || views[0].Actionable {
 		t.Fatalf("allow_always-only must be read-only: %+v", views)
 	}
@@ -156,7 +164,7 @@ func TestChatApprovalParseSafeProjectionAndOptionShapes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse missing: %v", err)
 	}
-	views = buildApprovalViews(records, testApprovalJob())
+	views = buildApprovalViews(records, testApprovalJob(), testApprovalNow())
 	if len(views) != 1 || views[0].AllowOnce || views[0].Deny || views[0].Actionable {
 		t.Fatalf("missing eligibility must be read-only: %+v", views)
 	}
@@ -167,7 +175,7 @@ func TestChatApprovalParseSafeProjectionAndOptionShapes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse no status: %v", err)
 	}
-	views = buildApprovalViews(records, testApprovalJob())
+	views = buildApprovalViews(records, testApprovalJob(), testApprovalNow())
 	if len(views) != 1 || views[0].State != "unknown" || views[0].Actionable {
 		t.Fatalf("missing status must be read-only: %+v", views)
 	}
@@ -223,7 +231,10 @@ func TestChatApprovalPollingOnlyWhileWaitingAndSingleFlight(t *testing.T) {
 	env.enableApprovalAccess(t)
 	oldEvery, oldTimeout := chatApprovalPollInterval, chatApprovalPollTimeout
 	chatApprovalPollInterval, chatApprovalPollTimeout = 20*time.Millisecond, 200*time.Millisecond
-	t.Cleanup(func() { chatApprovalPollInterval, chatApprovalPollTimeout = oldEvery, oldTimeout })
+	t.Cleanup(func() {
+		waitApprovalWorkers(t, env.svc)
+		chatApprovalPollInterval, chatApprovalPollTimeout = oldEvery, oldTimeout
+	})
 
 	var mu sync.Mutex
 	calls := 0
@@ -304,6 +315,7 @@ func startApprovalRig(t *testing.T, env *chatTestEnv, decideStatus int, blockDec
 	chatApprovalPollInterval, chatApprovalPollTimeout = 20*time.Millisecond, 500*time.Millisecond
 	chatApprovalConfirmWindow, chatApprovalConfirmEvery = time.Second, 100*time.Millisecond
 	t.Cleanup(func() {
+		waitApprovalWorkers(t, env.svc)
 		chatApprovalPollInterval, chatApprovalPollTimeout = oldEvery, oldTimeout
 		chatApprovalConfirmWindow, chatApprovalConfirmEvery = oldConfirm, oldConfirmEvery
 	})
@@ -341,6 +353,13 @@ func startApprovalRig(t *testing.T, env *chatTestEnv, decideStatus int, blockDec
 	waitChatStatus(t, env.svc, view.ChatID, ChatStatusWaiting)
 	waitApprovalView(t, env.svc, view.ChatID, "ap_1")
 	t.Cleanup(release)
+	// Stop the chat worker before the timing-variable cleanup waits for
+	// poll/confirmation goroutines: otherwise a late poll could Add to the
+	// WaitGroup while it is being waited on.
+	t.Cleanup(func() {
+		_, _ = env.svc.CancelChat(context.Background(), view.ChatID, "admin")
+		waitChatDone(t, env.svc, view.ChatID)
+	})
 	return view, sess, release, &decideCalls
 }
 
@@ -351,6 +370,21 @@ func approvalAdmission(t *testing.T, err error) *ChatAdmissionError {
 		t.Fatalf("expected ChatAdmissionError, got %v", err)
 	}
 	return ce
+}
+
+func waitApprovalWorkers(t *testing.T, svc *Service) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		svc.approvalPolls.Wait()
+		svc.approvalConfirms.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("approval poll/confirmation goroutines did not stop")
+	}
 }
 
 func TestChatApprovalDecisionValidationAndAuditFailClosed(t *testing.T) {
@@ -491,6 +525,7 @@ func TestChatApprovalConfirmer(t *testing.T) {
 	chatApprovalPollInterval, chatApprovalPollTimeout = 20*time.Millisecond, 500*time.Millisecond
 	chatApprovalConfirmWindow, chatApprovalConfirmEvery = 2*time.Second, 50*time.Millisecond
 	t.Cleanup(func() {
+		waitApprovalWorkers(t, env.svc)
 		chatApprovalPollInterval, chatApprovalPollTimeout = oldEvery, oldTimeout
 		chatApprovalConfirmWindow, chatApprovalConfirmEvery = oldConfirm, oldConfirmEvery
 	})
@@ -587,5 +622,598 @@ func TestChatApprovalViewFreezesOnTerminal(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("terminal job missing from thread: %+v", thread.Jobs)
+	}
+}
+
+// --- Codex review fixes (2026-11-28) ---------------------------------------
+
+func installApprovalJob(env *chatTestEnv, job *ChatJob) {
+	env.svc.chatMu.Lock()
+	env.svc.chatJobs[job.ID] = job
+	env.svc.chatMu.Unlock()
+}
+
+func testApprovalJobFor(env *chatTestEnv, id, status string, sess chatSession) *ChatJob {
+	job := testApprovalJob()
+	job.ID = id
+	job.AccountID = env.account.ID
+	job.PeerID = "alice"
+	job.Status = status
+	job.session = sess
+	return job
+}
+
+func fakePostCalls(sess *fakeChatSession) int {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	n := 0
+	for _, c := range sess.serviceCalls {
+		if c.verb == http.MethodPost {
+			n++
+		}
+	}
+	return n
+}
+
+func fakeServiceCallCount(sess *fakeChatSession) int {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return len(sess.serviceCalls)
+}
+
+func waitFakeApprovalPost(t *testing.T, sess *fakeChatSession) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if fakePostCalls(sess) > 0 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("decision never reached the upstream POST")
+}
+
+func TestChatApprovalDecisionRequiresWaitingStatus(t *testing.T) {
+	for _, status := range []string{ChatStatusPreparing, ChatStatusSending, ChatStatusConfirming} {
+		t.Run(status, func(t *testing.T) {
+			env := newChatTestEnv(t)
+			env.enableApprovalAccess(t)
+			sess := &fakeChatSession{resolvedSID: "sid_main"}
+			job := testApprovalJobFor(env, "mc_not_waiting", status, sess)
+			installApprovalJob(env, job)
+
+			_, err := env.svc.DecideApproval(context.Background(), job.ID, "ap_1", "deny")
+			ce := approvalAdmission(t, err)
+			if ce.Status != 409 || ce.Code != "chat_not_waiting" {
+				t.Fatalf("status=%s admission: %+v", status, ce)
+			}
+			if n := fakeServiceCallCount(sess); n != 0 {
+				t.Fatalf("non-waiting job reached upstream %d time(s)", n)
+			}
+		})
+	}
+}
+
+func TestChatApprovalDecisionPinsSessionAcrossFetch(t *testing.T) {
+	env := newChatTestEnv(t)
+	env.enableApprovalAccess(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	original := &fakeChatSession{resolvedSID: "sid_main"}
+	original.serviceFn = func(_ int, verb, path string, _ []byte) (*appResponse, error) {
+		if verb == http.MethodGet && path == "/approvals" {
+			once.Do(func() { close(started) })
+			<-release
+			return &appResponse{Status: 200, Body: approvalsBody(approvalRecord("ap_1")), EndBody: true}, nil
+		}
+		return &appResponse{Status: 200, Body: []byte(`{}`), EndBody: true}, nil
+	}
+	// A reconnect keeps the resolved sid but replaces the transport session.
+	replacement := &fakeChatSession{resolvedSID: "sid_main"}
+	job := testApprovalJobFor(env, "mc_pinned", ChatStatusWaiting, original)
+	installApprovalJob(env, job)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := env.svc.DecideApproval(context.Background(), job.ID, "ap_1", "deny")
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("decision list fetch never started")
+	}
+	// Simulate a reconnect: the job now points at a different transport
+	// session while the list fetch is still in flight.
+	job.mu.Lock()
+	job.session = replacement
+	job.mu.Unlock()
+	close(release)
+
+	if err := <-done; !errors.Is(err, ErrChatNotActive) {
+		t.Fatalf("session swap was not rejected: %v", err)
+	}
+	if n := fakePostCalls(original); n != 0 {
+		t.Fatalf("pinned old session received %d POST(s)", n)
+	}
+	if n := fakeServiceCallCount(replacement); n != 0 {
+		t.Fatalf("replacement session was used %d time(s)", n)
+	}
+}
+
+func TestChatApprovalDecisionRejectsLeavingWaitingDuringFetch(t *testing.T) {
+	env := newChatTestEnv(t)
+	env.enableApprovalAccess(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	sess := &fakeChatSession{resolvedSID: "sid_main"}
+	sess.serviceFn = func(_ int, verb, path string, _ []byte) (*appResponse, error) {
+		if verb == http.MethodGet && path == "/approvals" {
+			once.Do(func() { close(started) })
+			<-release
+			return &appResponse{Status: 200, Body: approvalsBody(approvalRecord("ap_1")), EndBody: true}, nil
+		}
+		return &appResponse{Status: 200, Body: []byte(`{}`), EndBody: true}, nil
+	}
+	job := testApprovalJobFor(env, "mc_leaving", ChatStatusWaiting, sess)
+	installApprovalJob(env, job)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := env.svc.DecideApproval(context.Background(), job.ID, "ap_1", "deny")
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("decision list fetch never started")
+	}
+	job.mu.Lock()
+	job.Status = ChatStatusConfirming
+	job.mu.Unlock()
+	close(release)
+
+	err := <-done
+	ce := approvalAdmission(t, err)
+	if ce.Status != 409 || ce.Code != "chat_not_waiting" {
+		t.Fatalf("leaving waiting was not rejected: %+v", ce)
+	}
+	if n := fakePostCalls(sess); n != 0 {
+		t.Fatalf("upstream decide was called %d time(s)", n)
+	}
+}
+
+func TestChatApprovalDecisionRejectsRevocationDuringFetch(t *testing.T) {
+	env := newChatTestEnv(t)
+	env.enableApprovalAccess(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	sess := &fakeChatSession{resolvedSID: "sid_main"}
+	sess.serviceFn = func(_ int, verb, path string, _ []byte) (*appResponse, error) {
+		if verb == http.MethodGet && path == "/approvals" {
+			once.Do(func() { close(started) })
+			<-release
+			return &appResponse{Status: 200, Body: approvalsBody(approvalRecord("ap_1")), EndBody: true}, nil
+		}
+		return &appResponse{Status: 200, Body: []byte(`{}`), EndBody: true}, nil
+	}
+	job := testApprovalJobFor(env, "mc_revoked_fetch", ChatStatusWaiting, sess)
+	installApprovalJob(env, job)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := env.svc.DecideApproval(context.Background(), job.ID, "ap_1", "deny")
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("decision list fetch never started")
+	}
+	// The decision is still fetching, so revocation must not wait on it.
+	if _, err := env.svc.SetApprovalAccess(env.account.ID, false, "test", "admin"); err != nil {
+		t.Fatalf("revoke while fetching: %v", err)
+	}
+	close(release)
+
+	err := <-done
+	ce := approvalAdmission(t, err)
+	if ce.Status != 403 || ce.Code != "muse_approval_access_required" {
+		t.Fatalf("revocation during fetch was not rechecked: %+v", ce)
+	}
+	if n := fakePostCalls(sess); n != 0 {
+		t.Fatalf("upstream decide was called after revocation: %d", n)
+	}
+}
+
+func TestChatApprovalRevocationWaitsForInFlightDecision(t *testing.T) {
+	env := newChatTestEnv(t)
+	env.enableApprovalAccess(t)
+	view, sess, release, _ := startApprovalRig(t, env, 200, true)
+
+	decided := make(chan error, 1)
+	go func() {
+		_, err := env.svc.DecideApproval(context.Background(), view.ChatID, "ap_1", "deny")
+		decided <- err
+	}()
+	waitFakeApprovalPost(t, sess)
+
+	revoked := make(chan error, 1)
+	go func() {
+		_, err := env.svc.SetApprovalAccess(env.account.ID, false, "test", "admin")
+		revoked <- err
+	}()
+	select {
+	case err := <-revoked:
+		t.Fatalf("revocation completed while the decision dispatch was in flight: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	release()
+	if err := <-decided; err != nil {
+		t.Fatalf("decision: %v", err)
+	}
+	if err := <-revoked; err != nil {
+		t.Fatalf("revocation after dispatch: %v", err)
+	}
+	acct, err := env.svc.Get(env.account.ID)
+	if err != nil {
+		t.Fatalf("get account: %v", err)
+	}
+	if acct.ApprovalEnabled {
+		t.Fatal("approval switch is still on after revocation")
+	}
+	v, err := env.svc.GetChat(view.ChatID)
+	if err != nil {
+		t.Fatalf("get chat: %v", err)
+	}
+	if len(v.Approvals) != 0 {
+		t.Fatalf("revocation did not clear the card snapshot: %+v", v.Approvals)
+	}
+	if _, err := env.svc.CancelChat(context.Background(), view.ChatID, "admin"); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	waitChatDone(t, env.svc, view.ChatID)
+}
+
+func TestChatApprovalPeerRebindWaitsForInFlightDecision(t *testing.T) {
+	env := newChatTestEnv(t)
+	env.enableApprovalAccess(t)
+	view, sess, release, _ := startApprovalRig(t, env, 200, true)
+
+	decided := make(chan error, 1)
+	go func() {
+		_, err := env.svc.DecideApproval(context.Background(), view.ChatID, "ap_1", "deny")
+		decided <- err
+	}()
+	waitFakeApprovalPost(t, sess)
+
+	peer := "bob"
+	rebound := make(chan error, 1)
+	go func() {
+		_, err := env.svc.Update(env.account.ID, nil, &peer, nil, nil)
+		rebound <- err
+	}()
+	select {
+	case err := <-rebound:
+		t.Fatalf("peer rebind completed while the decision dispatch was in flight: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	release()
+	if err := <-decided; err != nil {
+		t.Fatalf("decision: %v", err)
+	}
+	if err := <-rebound; err != nil {
+		t.Fatalf("peer rebind after dispatch: %v", err)
+	}
+	acct, err := env.svc.Get(env.account.ID)
+	if err != nil {
+		t.Fatalf("get account: %v", err)
+	}
+	if acct.PeerID != "bob" || acct.ApprovalEnabled {
+		t.Fatalf("peer rebind did not reset approval access: %+v", acct)
+	}
+	// The rebind also cancels the old account's in-flight chat.
+	waitChatDone(t, env.svc, view.ChatID)
+}
+
+type blockingSaveStore struct {
+	store.Store
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *blockingSaveStore) SaveMuseAccount(a *store.MuseAccount) error {
+	s.once.Do(func() {
+		close(s.entered)
+		<-s.release
+	})
+	return s.Store.SaveMuseAccount(a)
+}
+
+func TestChatApprovalAccessUpdateSerializesWithWholeRowSave(t *testing.T) {
+	env := newChatTestEnv(t)
+	blocked := &blockingSaveStore{
+		Store: env.svc.st, entered: make(chan struct{}), release: make(chan struct{}),
+	}
+	env.svc.st = blocked
+
+	label := "blocked update"
+	updated := make(chan error, 1)
+	go func() {
+		_, err := env.svc.Update(env.account.ID, &label, nil, nil, nil)
+		updated <- err
+	}()
+	select {
+	case <-blocked.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("whole-row save never started")
+	}
+
+	granted := make(chan error, 1)
+	go func() {
+		_, err := env.svc.SetApprovalAccess(env.account.ID, true, "test", "admin")
+		granted <- err
+	}()
+	select {
+	case err := <-granted:
+		t.Fatalf("SetApprovalAccess completed during a whole-row save: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(blocked.release)
+	if err := <-updated; err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	if err := <-granted; err != nil {
+		t.Fatalf("SetApprovalAccess: %v", err)
+	}
+	acct, err := env.svc.Get(env.account.ID)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if !acct.ApprovalEnabled {
+		t.Fatal("stale whole-row save overwrote approval_enabled")
+	}
+}
+
+func TestChatApprovalExpiredIsReadOnlyAndRejected(t *testing.T) {
+	env := newChatTestEnv(t)
+	env.enableApprovalAccess(t)
+	now := testApprovalNow()
+	rec := approvalRecord("ap_expired")
+	rec["request_expires_at_ms"] = float64(now.Add(-time.Second).UnixMilli())
+	records, err := parseChatApprovals(approvalsBody(rec))
+	if err != nil || len(records) != 1 {
+		t.Fatalf("parse: %+v %v", records, err)
+	}
+	views := buildApprovalViews(records, testApprovalJob(), now)
+	if len(views) != 1 {
+		t.Fatalf("views: %+v", views)
+	}
+	if views[0].State != chatApprovalStateExpired || views[0].Actionable {
+		t.Fatalf("expired card must be read-only: %+v", views[0])
+	}
+
+	sess := &fakeChatSession{resolvedSID: "sid_main"}
+	sess.serviceFn = func(_ int, verb, path string, _ []byte) (*appResponse, error) {
+		if verb == http.MethodGet && path == "/approvals" {
+			return &appResponse{Status: 200, Body: approvalsBody(rec), EndBody: true}, nil
+		}
+		return &appResponse{Status: 200, Body: []byte(`{}`), EndBody: true}, nil
+	}
+	job := testApprovalJobFor(env, "mc_expired", ChatStatusWaiting, sess)
+	installApprovalJob(env, job)
+
+	_, derr := env.svc.DecideApproval(context.Background(), job.ID, "ap_expired", "deny")
+	ce := approvalAdmission(t, derr)
+	if ce.Status != 409 || ce.Code != "approval_expired" {
+		t.Fatalf("expired decision: %+v", ce)
+	}
+	if n := fakePostCalls(sess); n != 0 {
+		t.Fatalf("expired approval reached upstream %d time(s)", n)
+	}
+	v, err := env.svc.GetChat(job.ID)
+	if err != nil {
+		t.Fatalf("get chat: %v", err)
+	}
+	foundExpired := false
+	for _, a := range v.Approvals {
+		if a.ApprovalID == "ap_expired" && a.State == chatApprovalStateExpired && !a.Actionable {
+			foundExpired = true
+		}
+	}
+	if !foundExpired {
+		t.Fatalf("expired card state missing: %+v", v.Approvals)
+	}
+}
+
+func TestChatApprovalConfirmerDoesNotOverwriteTerminalState(t *testing.T) {
+	env := newChatTestEnv(t)
+	env.enableApprovalAccess(t)
+	oldEvery, oldWindow := chatApprovalConfirmEvery, chatApprovalConfirmWindow
+	chatApprovalConfirmEvery, chatApprovalConfirmWindow = 20*time.Millisecond, time.Second
+	t.Cleanup(func() {
+		chatApprovalConfirmEvery, chatApprovalConfirmWindow = oldEvery, oldWindow
+	})
+	job := &ChatJob{
+		ID: "mc_conf_terminal", AccountID: env.account.ID, PeerID: "alice",
+		Status: ChatStatusWaiting, CreatedAt: env.svc.now().Unix(),
+		approvals: []ChatApprovalView{{
+			ApprovalID: "ap_1", Status: "pending", State: chatApprovalStateSubmitted,
+			Association: "round",
+		}},
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		env.svc.confirmApprovalDecision(job, "ap_1", "deny", 0)
+	}()
+	time.Sleep(10 * time.Millisecond)
+	job.mu.Lock()
+	job.Status = ChatStatusTimeout
+	job.mu.Unlock()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("terminal confirmer did not stop")
+	}
+
+	job.mu.Lock()
+	defer job.mu.Unlock()
+	if len(job.approvals) != 1 || job.approvals[0].State != chatApprovalStateSubmitted {
+		t.Fatalf("terminal confirmer overwrote the frozen card: %+v", job.approvals)
+	}
+}
+
+func TestChatApprovalConfirmerBoundsRequestsByDeadline(t *testing.T) {
+	env := newChatTestEnv(t)
+	env.enableApprovalAccess(t)
+	oldEvery, oldWindow, oldTimeout := chatApprovalConfirmEvery, chatApprovalConfirmWindow, chatApprovalPollTimeout
+	chatApprovalConfirmEvery, chatApprovalConfirmWindow, chatApprovalPollTimeout = 20*time.Millisecond, 200*time.Millisecond, 2*time.Second
+	t.Cleanup(func() {
+		chatApprovalConfirmEvery, chatApprovalConfirmWindow, chatApprovalPollTimeout = oldEvery, oldWindow, oldTimeout
+	})
+	entered := make(chan time.Duration, 1)
+	sess := &fakeChatSession{resolvedSID: "sid_main"}
+	sess.serviceCtxFn = func(ctx context.Context, _ int, verb, path string, _ []byte) (*appResponse, error) {
+		if verb == http.MethodGet && path == "/approvals" {
+			if dl, ok := ctx.Deadline(); ok {
+				select {
+				case entered <- time.Until(dl):
+				default:
+				}
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return &appResponse{Status: 200, Body: []byte(`{}`), EndBody: true}, nil
+	}
+	job := &ChatJob{
+		ID: "mc_conf_deadline", AccountID: env.account.ID, PeerID: "alice",
+		Status: ChatStatusWaiting, CreatedAt: env.svc.now().Unix(), session: sess,
+		approvals: []ChatApprovalView{{
+			ApprovalID: "ap_1", Status: "pending", State: chatApprovalStateSubmitted,
+			Association: "round",
+		}},
+	}
+	start := time.Now()
+	done := make(chan struct{})
+	go func() {
+		env.svc.confirmApprovalDecision(job, "ap_1", "deny", 0)
+		close(done)
+	}()
+	select {
+	case left := <-entered:
+		if left > chatApprovalConfirmWindow {
+			t.Fatalf("list request deadline %v exceeds the confirmation window %v", left, chatApprovalConfirmWindow)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("confirmer never issued the bounded list request")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("confirmer did not stop at its deadline")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("confirmer exceeded its deadline: %v", elapsed)
+	}
+	sess.mu.Lock()
+	histCalls := sess.historyCalls
+	sess.mu.Unlock()
+	if histCalls != 0 {
+		t.Fatalf("history was read after the deadline: %d", histCalls)
+	}
+}
+
+func TestChatApprovalRefreshDoesNotPublishAfterRevocation(t *testing.T) {
+	env := newChatTestEnv(t)
+	env.enableApprovalAccess(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	sess := &fakeChatSession{resolvedSID: "sid_main"}
+	sess.serviceFn = func(_ int, verb, path string, _ []byte) (*appResponse, error) {
+		if verb == http.MethodGet && path == "/approvals" {
+			once.Do(func() { close(started) })
+			<-release
+			return &appResponse{Status: 200, Body: approvalsBody(approvalRecord("ap_1")), EndBody: true}, nil
+		}
+		return &appResponse{Status: 200, Body: []byte(`{}`), EndBody: true}, nil
+	}
+	job := testApprovalJobFor(env, "mc_refresh_revoked", ChatStatusWaiting, sess)
+	installApprovalJob(env, job)
+
+	done := make(chan struct{})
+	go func() {
+		env.svc.refreshApprovalsForJob(context.Background(), job, "", "")
+		close(done)
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("refresh list fetch never started")
+	}
+	if _, err := env.svc.SetApprovalAccess(env.account.ID, false, "test", "admin"); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("refresh did not return")
+	}
+	job.mu.Lock()
+	n := len(job.approvals)
+	job.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("refresh republished cards after revocation: %d", n)
+	}
+}
+
+func TestChatApprovalConfirmerStopsFetchingAfterRevocation(t *testing.T) {
+	env := newChatTestEnv(t)
+	env.enableApprovalAccess(t)
+	oldEvery, oldWindow := chatApprovalConfirmEvery, chatApprovalConfirmWindow
+	chatApprovalConfirmEvery, chatApprovalConfirmWindow = 200*time.Millisecond, time.Second
+	t.Cleanup(func() {
+		chatApprovalConfirmEvery, chatApprovalConfirmWindow = oldEvery, oldWindow
+	})
+	var gets atomic.Int32
+	sess := &fakeChatSession{resolvedSID: "sid_main"}
+	sess.serviceFn = func(_ int, verb, path string, _ []byte) (*appResponse, error) {
+		if verb == http.MethodGet && path == "/approvals" {
+			gets.Add(1)
+			return &appResponse{Status: 200, Body: approvalsBody(approvalRecord("ap_1")), EndBody: true}, nil
+		}
+		return &appResponse{Status: 200, Body: []byte(`{}`), EndBody: true}, nil
+	}
+	job := &ChatJob{
+		ID: "mc_conf_revoked", AccountID: env.account.ID, PeerID: "alice",
+		Status: ChatStatusWaiting, CreatedAt: env.svc.now().Unix(), session: sess,
+		approvals: []ChatApprovalView{{
+			ApprovalID: "ap_1", Status: "pending", State: chatApprovalStateSubmitted,
+			Association: "round",
+		}},
+	}
+	installApprovalJob(env, job)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		env.svc.confirmApprovalDecision(job, "ap_1", "deny", 0)
+	}()
+	if _, err := env.svc.SetApprovalAccess(env.account.ID, false, "test", "admin"); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("confirmer did not stop after revocation")
+	}
+	if n := gets.Load(); n != 0 {
+		t.Fatalf("confirmer fetched approvals after revocation: %d", n)
 	}
 }

@@ -98,18 +98,19 @@ preparing → sending → confirming → waiting → replied
 - 独立开关 `muse_accounts.approval_enabled`，默认 0；与 `chat_enabled` 无关。admin-only 端点 `POST /admin/muse/accounts/{id}/approval-access {enabled, reason}`；重新授权/peer 变更会重置为 0。
 - 只在 job `waiting` 窗口内轮询 sentinel `GET /approvals`：独立 10s 间隔、单次 9s 超时、单飞、失败退避、job 终态即停；原始 body 不落库/不写日志。
 - 关联（D4）：先按账号（审批经该 job 的自己账号连接取得），再要求 `session_scope_id`/`thread_id` 匹配 resolved sid；scope 带 `message_id`/`tool_call_id` 时必须匹配本轮历史 id，否则卡片只读。只有会话级匹配也只读；绝不按时间猜。
-- 逐条决策端点 `POST /admin/muse/chat/{chat_id}/approvals/{approval_id}/decide`，body 只接受 `decision=deny|allow_once`。服务端重新拉列表校验状态/关联/eligibility；`approval_enabled=0` 403；同一审批单飞，第二个并发请求 409 `already_deciding`。
+- 逐条决策端点 `POST /admin/muse/chat/{chat_id}/approvals/{approval_id}/decide`，body 只接受 `decision=deny|allow_once`。只有 job `waiting` 才准入（否则 409 `chat_not_waiting`），并钉住校验过的 session/sid 贯穿列表拉取与决策；服务端重新拉列表校验状态/关联/eligibility；`approval_enabled=0` 403；过期 409 `approval_expired`；同一审批单飞，第二个并发请求 409 `already_deciding`。最终开关复查 + 决策审计 + 上游调用与撤销/重新授权/peer 换绑串行化。
 - 审计顺序：决策前 `muse.chat.approval_deciding`（写失败阻断发送），决策后 `muse.chat.approval_decided`；只存元数据。`allow_always` 永不渲染、服务层也拒绝。
+- 卡片只投影严格 allowlist 的 scope 键；不再透传上游 `display`/`display_name` 自由文本。审批自身 `request_expires_at_ms` 过期时卡片为只读 `expired` 状态。
 - 2xx 只算 `submitted`；确认器在 30s 内复查状态与 history，才进入 `confirmed`/`unconfirmed`。job 终态卡片冻结为“对话已结束等待，审批仍在 Muse 待处理”。
 
 ## 审批探针（隐藏）
 
-探针保留用于设计报告 §4.5 的 P0–P2 证据；卡片本身走独立轮询/审计（见上）。探针是 admin-only、默认关闭、明确标注的实验入口：
+只读探针保留用于设计报告 §4.5 的 P0–P1 证据；P2（逐条决策）的变异探针路由已在 2026-11-28 修复中移除，所有决策只走审批卡片端点（见上）。探针是 admin-only、默认关闭、明确标注的实验入口：
 
 - 复用某个在途 chat job 的既有 Noise 连接与 lease，不新建连接；service 1 = sentinel。
 - 请求必须带 `"probe": true`，否则 403 `muse_probe_disabled`。
 - 输出只回到请求方（探针环境），不写审计、不写服务端日志；不要把返回正文贴进报告或工单。
-- 只测 `deny` / `allow_once`；`allow_always` 在代码里直接拒绝（400 `probe_allow_always_forbidden`）。
+- 只读：探针只发 `GET /approvals`，不提交任何决策；`POST /admin/muse/chat/probe/decide` 已移除（404）。
 - 每个请求只做一步，不批量、不自动、不重试。
 
 ### P0：service 1 可达
@@ -128,19 +129,20 @@ curl -sS -b "<admin cookie>" -H 'content-type: application/json' \
 
 同一端点返回 `body`（`/approvals` 原始 JSON，约 123KB）。在探针环境内检查每条 pending 项的 `decision_options` 与 `scope` 字段。**只记录字段名与形状，不把标题/详情写进报告。**
 
-### P2：逐条决策
+### P2：逐条决策（旧探针路由已移除）
 
-对一条待批项，先 `deny`，每种请求体变体单独发一次（`with_id` / `decision_only` / `empty`），每次只发一条：
+`POST /admin/muse/chat/probe/decide` 不再注册，返回 404。它曾经绕过 `approval_enabled`、本轮关联、`approval_deciding` 审计与单飞锁，因此不能作为决策入口保留。
+
+需要演练决策时，只能在操作员在场、staging 环境、审批卡片真实出现后使用受保护的卡片端点：
 
 ```bash
 curl -sS -b "<admin cookie>" -H 'content-type: application/json' \
-  -d '{"chat_id":"mc_...","probe":true,"approval_id":"ap_...","decision":"deny","variant":"with_id"}' \
-  https://<relay>/admin/muse/chat/probe/decide
+  -d '{"decision":"deny"}' \
+  https://<relay>/admin/muse/chat/mc_.../approvals/ap_.../decide
 ```
 
-- 2xx 只表示“已提交”，不是“已生效”。随后再次调用 `/probe/approvals` 看状态变化，并在 30 秒内观察 agent 是否继续；没有继续就显示/记录“已提交，未见继续”。
-- `deny` 之后再对另一条（或经操作员确认的同一条新请求）试 `allow_once`；不测 `allow_always`。
-- 任一步失败：关运行时开关并停止；不要扩大范围。范围仅 erdan、先 staging、操作员在场。
+- 端点要求 job `waiting`、该成员 `approval_enabled=1`、审批仍 `pending` 且关联本轮；2xx 只表示“已提交”，随后由确认器在 30 秒窗口内观察状态与 agent 是否继续。
+- 不测 `allow_always`（服务层直接拒绝），不做真实生产决策；任何失败都按运行手册关闭开关并停止。
 
 ## v2 落点（R1–R26）
 

@@ -744,6 +744,8 @@ const CHAT_CODE_TEXT = {
   muse_approval_access_required: '该成员尚未开通审批代批；请在对话设置中单独开启。',
   already_deciding: '同一审批已有决策正在提交，请等待结果；不要重复点击。',
   approval_not_pending: '该审批已不在待处理状态（可能已过期或被处理）；卡片已刷新，请去 Muse 核对。',
+  approval_expired: '该审批已过期，不能在这里决策；请去 Muse 核对。',
+  chat_not_waiting: '该对话当前不在等待回复的审批窗口，不能决策。',
   approval_unassociated: '该审批未关联到本轮对话，不能在控制台决策。',
   decision_not_allowed: '当前 eligibility 不允许这个决策；卡片已刷新。',
   allow_always_forbidden: '不允许长期授权（allow_always）；只能拒绝或允许一次。',
@@ -926,11 +928,11 @@ function approvalStateText(a) {
 }
 
 function approvalActionText(a) {
-  const method = a.method || '';
-  const display = a.display || '';
-  if (method && display) return method + ' · ' + display;
+  // Only the validated method token is rendered. Free-text upstream labels
+  // (display/display_name) may contain commands or paths, so the server drops
+  // them and the card must not fall back to them either.
+  const method = (a && a.method) || '';
   if (method) return method;
-  if (display) return display;
   return '动作摘要未提供';
 }
 

@@ -270,6 +270,16 @@ type Service struct {
 	// polling or the console.
 	approvalMu       sync.Mutex
 	approvalDeciding map[string]bool
+	// approvalGate coordinates the final switch check + upstream dispatch of
+	// a decision (read side; also list publication and confirmation) with
+	// revocation, reauthorization, peer rebinding and account deletion (write
+	// side). Lock order is opMu -> approvalGate -> chatMu -> job.mu.
+	approvalGate sync.RWMutex
+	// approvalConfirms/approvalPolls track in-flight confirmation and polling
+	// goroutines so tests can wait for them before restoring the shortened
+	// timing variables.
+	approvalConfirms sync.WaitGroup
+	approvalPolls    sync.WaitGroup
 
 	// chatOpen is nil in production (the Service is its own gateway). Unit
 	// tests replace it with a fake session so the orchestration state machine
@@ -515,7 +525,16 @@ func (s *Service) Reauthorize(ctx context.Context, id, cookieInput string) (*Acc
 	a.ChatEnabledAt = 0
 	a.ChatEnabledBy = ""
 	a.ApprovalEnabled = false
-	if err := s.st.SaveMuseAccount(a); err != nil {
+	// Serialize the identity-change write with an admitted decision: the
+	// decision either finishes its upstream call first or is re-checked after
+	// this switch reset. The same gate blocks new list publication.
+	s.approvalGate.Lock()
+	err = s.st.SaveMuseAccount(a)
+	if err == nil && wasApprovalEnabled {
+		s.clearApprovalsForAccountLocked(a.ID)
+	}
+	s.approvalGate.Unlock()
+	if err != nil {
 		return nil, err
 	}
 	if wasChatEnabled {
@@ -523,7 +542,6 @@ func (s *Service) Reauthorize(ctx context.Context, id, cookieInput string) (*Acc
 	}
 	if wasApprovalEnabled {
 		s.auditApprovalAccessReset(a, "reauthorized", now)
-		s.clearApprovalsForAccount(a.ID)
 	}
 	s.recordRetry(a.ID, res)
 	go s.cancelChatsForAccount(a.ID, "reauthorized")
@@ -586,7 +604,17 @@ func (s *Service) Update(id string, label, peerID *string, autoWake, enabled *bo
 		a.ApprovalEnabled = false
 	}
 	a.UpdatedAt = s.now().Unix()
-	if err := s.st.SaveMuseAccount(a); err != nil {
+	// Every Update saves the whole row, including approval_enabled. Holding
+	// approvalGate while doing so makes the write atomic with respect to an
+	// admitted decision, and clearApprovalsForAccountLocked cannot republish
+	// cards after a peer rebind or account disable.
+	s.approvalGate.Lock()
+	err = s.st.SaveMuseAccount(a)
+	if err == nil && peerChanged && wasApprovalEnabled {
+		s.clearApprovalsForAccountLocked(a.ID)
+	}
+	s.approvalGate.Unlock()
+	if err != nil {
 		return nil, err
 	}
 	if peerChanged && wasChatEnabled {
@@ -594,7 +622,6 @@ func (s *Service) Update(id string, label, peerID *string, autoWake, enabled *bo
 	}
 	if peerChanged && wasApprovalEnabled {
 		s.auditApprovalAccessReset(a, "peer_changed", a.UpdatedAt)
-		s.clearApprovalsForAccount(a.ID)
 	}
 	// An account disable must stop an in-flight dialogue as well as future
 	// ones. Cancel runs in its own goroutine: this update still holds opMu,
@@ -622,7 +649,13 @@ func (s *Service) Revoke(id string) error {
 	if a == nil {
 		return ErrNotFound
 	}
-	if err := s.st.DeleteMuseAccount(id); err != nil {
+	s.approvalGate.Lock()
+	err = s.st.DeleteMuseAccount(id)
+	if err == nil {
+		s.clearApprovalsForAccountLocked(id)
+	}
+	s.approvalGate.Unlock()
+	if err != nil {
 		return err
 	}
 	go s.cancelChatsForAccount(id, "revoked")

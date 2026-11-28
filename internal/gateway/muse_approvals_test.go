@@ -16,6 +16,7 @@ import (
 type gatewayApprovalMock struct {
 	historyCalls atomic.Int32
 	decideStatus atomic.Int32
+	decideCalls  atomic.Int32
 }
 
 func (m *gatewayApprovalMock) handler(req musetest.Request) musetest.Response {
@@ -61,6 +62,7 @@ func (m *gatewayApprovalMock) handler(req musetest.Request) musetest.Response {
 			"pending": []any{rec}, "pending_approvals": []any{}, "schema_version": 1,
 		}})
 	case req.Verb == "POST" && len(req.Path) > len("/decide") && req.Path[len(req.Path)-len("/decide"):] == "/decide":
+		m.decideCalls.Add(1)
 		status := int(m.decideStatus.Load())
 		if status == 0 {
 			status = 200
@@ -228,6 +230,46 @@ func TestMuseApprovalUpstreamFailureMapsTo502(t *testing.T) {
 		map[string]any{"decision": "deny"}, admin)
 	if code != 502 || out["code"] != "muse_approval_failed" {
 		t.Fatalf("upstream 500: %d %+v", code, out)
+	}
+}
+
+func TestMuseChatMutatingProbeRouteGoneAndReadOnlyProbeWorks(t *testing.T) {
+	f := newFixture(t)
+	_, srv := newFakeMuseAPI(t)
+	_, noise := f.enableMuseChatNoise(t, srv.URL)
+	mock := &gatewayApprovalMock{}
+	noise.SetHandler(mock.handler)
+	f.registerPeer(t, "alice", "muse")
+	admin := f.adminLogin(t)
+	acct := f.authorizeMuse(t, admin, "alice", "alice@example.com")
+	id := acct["id"].(string)
+	for path, body := range map[string]map[string]any{
+		"/admin/muse/accounts/" + id + "/chat-access":     {"enabled": true},
+		"/admin/muse/accounts/" + id + "/approval-access": {"enabled": true},
+	} {
+		if code, out := f.doAuth(t, "POST", path, body, admin); code != 200 {
+			t.Fatalf("enable %s: %d %+v", path, code, out)
+		}
+	}
+	chatID := startGatewayApprovalChat(t, f, admin, "alice")
+
+	// The read-only probe still reuses the live job's sentinel connection.
+	code, out := f.doAuth(t, "POST", "/admin/muse/chat/probe/approvals",
+		map[string]any{"chat_id": chatID, "probe": true}, admin)
+	if code != 200 || out["service"] != float64(1) {
+		t.Fatalf("read-only probe: %d %+v", code, out)
+	}
+
+	// The mutating probe route is unreachable and made no upstream POST.
+	code, out = f.doAuth(t, "POST", "/admin/muse/chat/probe/decide", map[string]any{
+		"chat_id": chatID, "probe": true, "approval_id": "ap_1",
+		"decision": "deny", "variant": "with_id",
+	}, admin)
+	if code != 404 {
+		t.Fatalf("mutating probe route is still reachable: %d %+v", code, out)
+	}
+	if got := mock.decideCalls.Load(); got != 0 {
+		t.Fatalf("removed probe route reached upstream %d time(s)", got)
 	}
 }
 
