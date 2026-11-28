@@ -191,11 +191,29 @@ func (c *chatConn) failAll(err error) {
 func (c *chatConn) writeRequestService(ctx context.Context, service int, sink *chatSink,
 	verb, path string, body []byte, headers []noiseHeader) (writeAttempted bool, err error) {
 
+	return c.writeRequestServiceMode(ctx, service, sink, verb, path, body, headers, nil, false)
+}
+
+// writeRequestServiceContext is the context-aware writer used only by the
+// approval/sentinel calls and the bounded confirmation history read.
+func (c *chatConn) writeRequestServiceContext(ctx context.Context, service int, sink *chatSink,
+	verb, path string, body []byte, headers []noiseHeader, onWrite func()) (writeAttempted bool, err error) {
+
+	return c.writeRequestServiceMode(ctx, service, sink, verb, path, body, headers, onWrite, true)
+}
+
+func (c *chatConn) writeRequestServiceMode(ctx context.Context, service int, sink *chatSink,
+	verb, path string, body []byte, headers []noiseHeader, onWrite func(), contextAware bool) (writeAttempted bool, err error) {
+
 	if err := c.register(sink); err != nil {
 		return false, err
 	}
 	sf := &serviceFrame{StreamID: sink.streamID, Request: buildAppRequest(verb, path, body, headers)}
-	writeAttempted, err = c.parent.sendServiceFrameWithService(ctx, service, sf)
+	if contextAware {
+		writeAttempted, err = c.parent.sendServiceFrameWithServiceNotify(ctx, service, sf, onWrite)
+	} else {
+		writeAttempted, err = c.parent.sendServiceFrameWithService(ctx, service, sf)
+	}
 	if err != nil {
 		c.unregister(sink.streamID, sink)
 		sink.close()
@@ -218,12 +236,40 @@ func (c *chatConn) call(ctx context.Context, verb, path string, body []byte,
 func (c *chatConn) callService(ctx context.Context, service int, verb, path string, body []byte,
 	headers []noiseHeader) (*appResponse, error) {
 
+	return c.callServiceMode(ctx, service, verb, path, body, headers, nil, false)
+}
+
+// callServiceContext uses the context-aware writer but not the write-start
+// hook. The approval list read uses it so a busy writer cannot outlive the
+// caller's deadline.
+func (c *chatConn) callServiceContext(ctx context.Context, service int, verb, path string, body []byte,
+	headers []noiseHeader) (*appResponse, error) {
+
+	return c.callServiceMode(ctx, service, verb, path, body, headers, nil, true)
+}
+
+// callServiceNotify is callServiceContext plus onWrite, invoked immediately
+// after the encrypted frame has been written and before the response is
+// awaited.
+func (c *chatConn) callServiceNotify(ctx context.Context, service int, verb, path string, body []byte,
+	headers []noiseHeader, onWrite func()) (*appResponse, error) {
+
+	return c.callServiceMode(ctx, service, verb, path, body, headers, onWrite, true)
+}
+
+func (c *chatConn) callServiceMode(ctx context.Context, service int, verb, path string, body []byte,
+	headers []noiseHeader, onWrite func(), contextAware bool) (*appResponse, error) {
+
 	sink := newChatSink(c.nextStreamID())
 	defer func() {
 		c.unregister(sink.streamID, sink)
 		sink.close()
 	}()
-	if _, err := c.writeRequestService(ctx, service, sink, verb, path, body, headers); err != nil {
+	if contextAware {
+		if _, err := c.writeRequestServiceContext(ctx, service, sink, verb, path, body, headers, onWrite); err != nil {
+			return nil, err
+		}
+	} else if _, err := c.writeRequestService(ctx, service, sink, verb, path, body, headers); err != nil {
 		return nil, err
 	}
 	var resp *appResponse

@@ -576,3 +576,42 @@ func itoa64(n int64) string {
 	}
 	return string(b[i:])
 }
+
+// The Muse service hooks PeerPruner so pruning coordinates with in-flight
+// approval decisions. The hook must still perform the real prune (never be
+// treated as "skip pruning"), and its result feeds the usual stats.
+func TestPeerPrunerHookPerformsAndReportsPrune(t *testing.T) {
+	st := openTest(t)
+	now := int64(200 * 86400)
+	if err := st.CreatePeer(&store.Peer{ID: "stale", Status: "active", CreatedAt: 1, LastSeen: now - 8*86400}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreatePeer(&store.Peer{ID: "fresh", Status: "active", CreatedAt: 1, LastSeen: now - 86400}); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	r := New(st, Policy{
+		PeerPruneAfterDays: 7,
+		DataDir:            t.TempDir(),
+		PeerPruner: func(cutoff int64) (int64, error) {
+			calls++
+			return st.PrunePeers(cutoff)
+		},
+	})
+	stats, err := r.RunOnce(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("PeerPruner hook called %d time(s)", calls)
+	}
+	if stats["peers_pruned"] != 1 {
+		t.Fatalf("prune stats: %+v", stats)
+	}
+	if p, _ := st.GetPeer("stale"); p != nil {
+		t.Fatal("stale peer survived the hooked prune")
+	}
+	if p, _ := st.GetPeer("fresh"); p == nil {
+		t.Fatal("fresh peer was pruned")
+	}
+}

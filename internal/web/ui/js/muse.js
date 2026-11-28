@@ -744,6 +744,7 @@ const CHAT_CODE_TEXT = {
   muse_approval_access_required: '该成员尚未开通审批代批；请在对话设置中单独开启。',
   already_deciding: '同一审批已有决策正在提交，请等待结果；不要重复点击。',
   approval_not_pending: '该审批已不在待处理状态（可能已过期或被处理）；卡片已刷新，请去 Muse 核对。',
+  approval_access_changed: '审批授权在决策期间发生了变化（撤销/重新开通/换绑）；本次决策已取消，请刷新后重新操作。',
   approval_expired: '该审批已过期，不能在这里决策；请去 Muse 核对。',
   chat_not_waiting: '该对话当前不在等待回复的审批窗口，不能决策。',
   approval_unassociated: '该审批未关联到本轮对话，不能在控制台决策。',
@@ -903,6 +904,16 @@ export function museApprovalCountdown(expiresAtMS, nowSec = Math.floor(Date.now(
   return left + 's';
 }
 
+// museApprovalCardExpired is the client-side backstop for the cached-card
+// case: the server projects expire-at serving time, and the live tick uses the
+// same timestamp to disable buttons without waiting for the next poll. An
+// absent timestamp is not treated as expired (upstream status stays the source
+// of truth).
+export function museApprovalCardExpired(a, nowMs = Date.now()) {
+  const expires = Number((a && a.request_expires_at_ms) || 0);
+  return expires > 0 && Number(nowMs) >= expires;
+}
+
 function approvalAssociation(a) {
   switch (a && a.association) {
     case 'round': return { cls: 'ok', label: '已关联本轮次' };
@@ -1057,8 +1068,16 @@ function refreshChatLiveText(stream, jobs, nowSec) {
     if (target.textContent !== text) target.textContent = text;
   });
   stream.querySelectorAll('[data-approval-expires]').forEach((el) => {
-    const text = museApprovalCountdown(Number(el.dataset.approvalExpires || 0), nowSec);
+    const expires = Number(el.dataset.approvalExpires || 0);
+    const text = museApprovalCountdown(expires, nowSec);
     if (el.textContent !== text) el.textContent = text;
+    // Expiry is enforced on the wire and re-checked by the server; this only
+    // stops a cached, already-expired card from offering enabled buttons
+    // between polls.
+    if (museApprovalCardExpired({ request_expires_at_ms: expires }, nowSec * 1000)) {
+      const card = el.closest('.mchat-approval-card');
+      if (card) card.querySelectorAll('button[data-approval-act]').forEach((btn) => { btn.disabled = true; });
+    }
   });
   // Busy state is deliberately not part of the job signature: disable the
   // just-clicked buttons in place instead of forcing a full thread rewrite
@@ -1163,6 +1182,12 @@ async function decideChatApproval(chatID, approvalID, decision) {
   const job = chatThreadJobs().find((j) => j.chat_id === chatID);
   const a = job && (job.approvals || []).find((x) => x.approval_id === approvalID);
   if (!a || !a.actionable || a.state !== 'pending' || a.frozen || !CHAT_ACTIVE.has(job.status)) return;
+  if (museApprovalCardExpired(a)) {
+    // The card was cached across its expiry; let the server project the
+    // current state instead of sending a decision that must be rejected.
+    await loadMuseChatThread();
+    return;
+  }
   const label = decision === 'deny' ? '拒绝' : '允许一次';
   const ok = await confirmAction({
     title: `确认${label}这条 Muse 审批？`,
@@ -1172,6 +1197,12 @@ async function decideChatApproval(chatID, approvalID, decision) {
     okText: `确认${label}`,
   });
   if (!ok) return;
+  // The confirmation dialog is blocking; the approval may have expired while
+  // it was open. Re-check before marking busy/sending.
+  if (museApprovalCardExpired(a)) {
+    await loadMuseChatThread();
+    return;
+  }
   museState.chatApprovalBusy[approvalID] = true;
   delete museState.chatApprovalError[approvalID];
   refreshApprovalButtons();
@@ -1205,7 +1236,10 @@ function refreshApprovalButtons() {
   const stream = $('mchatStream');
   if (!stream) return;
   stream.querySelectorAll('button[data-approval-act]').forEach((btn) => {
-    btn.disabled = !!museState.chatApprovalBusy[btn.dataset.approvalId || ''];
+    const card = btn.closest('.mchat-approval-card');
+    const expires = Number(card?.querySelector('[data-approval-expires]')?.dataset.approvalExpires || 0);
+    btn.disabled = !!museState.chatApprovalBusy[btn.dataset.approvalId || ''] ||
+      museApprovalCardExpired({ request_expires_at_ms: expires });
   });
 }
 

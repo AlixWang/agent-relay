@@ -275,6 +275,20 @@ type Service struct {
 	// revocation, reauthorization, peer rebinding and account deletion (write
 	// side). Lock order is opMu -> approvalGate -> chatMu -> job.mu.
 	approvalGate sync.RWMutex
+	// approvalGen is a per-account authorization generation. It is captured
+	// when a decision/read is admitted and must still match at dispatch and
+	// publication. A revoke+regrant (or rebind/reauthorize/delete) bumps it,
+	// so work admitted under an older grant can never be validated by a new
+	// boolean switch. In-memory on purpose: in-flight work does not survive a
+	// restart, so no DB column/migration is needed.
+	approvalGenMu sync.Mutex
+	approvalGen   map[string]uint64
+	// approvalReads tracks in-flight approval list/history reads per account
+	// so an identity change can cancel them before it waits for the write side
+	// of approvalGate. Guarded by approvalReadMu.
+	approvalReadMu  sync.Mutex
+	approvalReads   map[string]map[uint64]context.CancelFunc
+	approvalReadSeq uint64
 	// approvalConfirms/approvalPolls track in-flight confirmation and polling
 	// goroutines so tests can wait for them before restoring the shortened
 	// timing variables.
@@ -402,6 +416,8 @@ func New(st store.Store, opt Options) (*Service, error) {
 		chatPerMin:        map[string][]int64{},
 		chatPerHour:       map[string][]int64{},
 		approvalDeciding:  map[string]bool{},
+		approvalGen:       map[string]uint64{},
+		approvalReads:     map[string]map[uint64]context.CancelFunc{},
 	}
 	s.verifyWake = s.verifyNoise
 	if created {
@@ -527,11 +543,19 @@ func (s *Service) Reauthorize(ctx context.Context, id, cookieInput string) (*Acc
 	a.ApprovalEnabled = false
 	// Serialize the identity-change write with an admitted decision: the
 	// decision either finishes its upstream call first or is re-checked after
-	// this switch reset. The same gate blocks new list publication.
+	// this switch reset. The same gate blocks new list publication. The
+	// generation bump and synchronous job invalidation ensure work admitted
+	// under the old identity can never dispatch or publish under the new one.
+	s.cancelApprovalReadsForAccount(a.ID)
 	s.approvalGate.Lock()
+	s.cancelApprovalReadsForAccount(a.ID)
 	err = s.st.SaveMuseAccount(a)
-	if err == nil && wasApprovalEnabled {
-		s.clearApprovalsForAccountLocked(a.ID)
+	if err == nil {
+		s.bumpApprovalGenerationLocked(a.ID)
+		if wasApprovalEnabled {
+			s.clearApprovalsForAccountLocked(a.ID)
+		}
+		s.invalidateChatsForAccountLocked(a.ID)
 	}
 	s.approvalGate.Unlock()
 	if err != nil {
@@ -608,10 +632,16 @@ func (s *Service) Update(id string, label, peerID *string, autoWake, enabled *bo
 	// approvalGate while doing so makes the write atomic with respect to an
 	// admitted decision, and clearApprovalsForAccountLocked cannot republish
 	// cards after a peer rebind or account disable.
+	disabled := enabled != nil && !*enabled
+	identityChanged := peerChanged || disabled
+	s.cancelApprovalReadsForAccount(a.ID)
 	s.approvalGate.Lock()
+	s.cancelApprovalReadsForAccount(a.ID)
 	err = s.st.SaveMuseAccount(a)
-	if err == nil && peerChanged && wasApprovalEnabled {
+	if err == nil && identityChanged {
+		s.bumpApprovalGenerationLocked(a.ID)
 		s.clearApprovalsForAccountLocked(a.ID)
+		s.invalidateChatsForAccountLocked(a.ID)
 	}
 	s.approvalGate.Unlock()
 	if err != nil {
@@ -624,11 +654,10 @@ func (s *Service) Update(id string, label, peerID *string, autoWake, enabled *bo
 		s.auditApprovalAccessReset(a, "peer_changed", a.UpdatedAt)
 	}
 	// An account disable must stop an in-flight dialogue as well as future
-	// ones. Cancel runs in its own goroutine: this update still holds opMu,
-	// and a preparing worker may be waiting for that same lock. The cancel
-	// path only needs the job/session locks and the connection's write lock.
-	disabled := enabled != nil && !*enabled
-	if peerChanged || disabled {
+	// ones. The local jobs were already invalidated synchronously under the
+	// gate above; this goroutine only sends the best-effort upstream cancel
+	// (it must not hold opMu, and a preparing worker may be waiting for it).
+	if identityChanged {
 		reason := "peer_changed"
 		if disabled {
 			reason = "account_disabled"
@@ -649,10 +678,14 @@ func (s *Service) Revoke(id string) error {
 	if a == nil {
 		return ErrNotFound
 	}
+	s.cancelApprovalReadsForAccount(id)
 	s.approvalGate.Lock()
+	s.cancelApprovalReadsForAccount(id)
 	err = s.st.DeleteMuseAccount(id)
 	if err == nil {
+		s.bumpApprovalGenerationLocked(id)
 		s.clearApprovalsForAccountLocked(id)
+		s.invalidateChatsForAccountLocked(id)
 	}
 	s.approvalGate.Unlock()
 	if err != nil {

@@ -12,7 +12,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const mod = await import(pathToFileURL(path.join(here, 'js', 'muse.js')).href);
 const {
   museState, museChatJobHTML, museChatApprovalsHTML, museApprovalCardHTML,
-  museApprovalCountdown,
+  museApprovalCountdown, museApprovalCardExpired,
 } = mod;
 
 const assert = (cond, msg) => {
@@ -106,5 +106,16 @@ assert(unconfirmedNoChange.includes('决策已提交，状态未确认'), 'no-ch
 assert(museChatApprovalsHTML({ chat_id: 'mc_none' }) === '', 'no approvals renders nothing');
 assert(museApprovalCountdown(1_900_000_000_000, 1_899_999_940) === '1 分钟', 'approval countdown minutes');
 assert(museApprovalCountdown(1_900_000_000_000, 1_900_000_100) === '已过期', 'approval countdown expired');
+
+// Live expiry backstop: a cached card uses the absolute upstream timestamp.
+assert(museApprovalCardExpired({ request_expires_at_ms: 1_900_000_000_000 }, 1_900_000_000_000) === true,
+  'expiry at the exact timestamp is expired');
+assert(museApprovalCardExpired({ request_expires_at_ms: 1_900_000_000_000 }, 1_899_999_999_999) === false,
+  'one millisecond before expiry is still actionable');
+assert(museApprovalCardExpired({ request_expires_at_ms: 0 }) === false,
+  'missing expiry is not treated as expired');
+const staleExpired = museApprovalCardHTML({ ...base, approval_id: 'ap_live_exp', request_expires_at_ms: 1_899_999_000_000 }, job);
+assert(staleExpired.includes('data-approval-act="deny"'),
+  'server eligibility is authoritative in rendered markup (live tick disables it)');
 
 console.log('ok muse approval card');

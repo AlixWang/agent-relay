@@ -1354,7 +1354,19 @@ func (s *Server) handleAdminDeletePeer(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	now := time.Now().Unix()
 	deleteResources := r.URL.Query().Get("delete_resources") == "1"
-	n, err := s.st.DeletePeerWithResourcePolicy(id, now, deleteResources)
+	deletePeer := func() (int64, error) {
+		return s.st.DeletePeerWithResourcePolicy(id, now, deleteResources)
+	}
+	var n int64
+	var err error
+	if s.muse != nil {
+		// Deletion removes muse_accounts, so it must share the approval
+		// dispatch gate with decisions and invalidate the account's jobs and
+		// card snapshots before the request returns.
+		n, err = s.muse.CoordinatePeerDeletion(id, deletePeer)
+	} else {
+		n, err = deletePeer()
+	}
 	if err != nil {
 		if strings.Contains(err.Error(), "unknown peer") {
 			writeErr(w, 404, "unknown peer")

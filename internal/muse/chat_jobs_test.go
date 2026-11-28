@@ -23,7 +23,10 @@ type fakeChatSession struct {
 	// serviceCtxFn/historyCtxFn are context-aware variants used by the
 	// confirmation-deadline tests; they take precedence when set.
 	serviceCtxFn func(ctx context.Context, service int, verb, path string, body []byte) (*appResponse, error)
-	resolvedSID  string
+	// notifyFn implements the optional serviceCallNotify interface used by the
+	// decision dispatch path (final job check / wire-write serialization).
+	notifyFn    func(ctx context.Context, service int, verb, path string, body []byte, onWrite func()) (*appResponse, error)
+	resolvedSID string
 
 	historyCalls int
 	sendCalls    int
@@ -90,6 +93,22 @@ func (f *fakeChatSession) serviceCall(ctx context.Context, service int, verb, pa
 		return fn(service, verb, path, body)
 	}
 	return &appResponse{Status: 200, Body: []byte(`{"approvals":[]}`), EndBody: true}, nil
+}
+
+// serviceCallNotify is the optional write-start-hook path used by the final
+// approval decision. Without a test hook it behaves like serviceCall and calls
+// onWrite once, just as the live transport does after writing the frame.
+func (f *fakeChatSession) serviceCallNotify(ctx context.Context, service int, verb, path string, body []byte, onWrite func()) (*appResponse, error) {
+	f.mu.Lock()
+	notifyFn := f.notifyFn
+	f.mu.Unlock()
+	if notifyFn != nil {
+		return notifyFn(ctx, service, verb, path, body, onWrite)
+	}
+	if onWrite != nil {
+		onWrite()
+	}
+	return f.serviceCall(ctx, service, verb, path, body)
 }
 
 func (f *fakeChatSession) resolvedSessionID() string {

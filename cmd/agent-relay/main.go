@@ -318,7 +318,7 @@ func main() {
 	fx.Start(ctx)
 	go presenceLoop(ctx, p)
 	go verifyLoop(ctx, v)
-	go retentionLoop(ctx, st, cfg, resSvc, mcpSrv)
+	go retentionLoop(ctx, st, cfg, resSvc, mcpSrv, museSvc)
 	if museSvc != nil && cfg.MuseKeepaliveSecs > 0 {
 		go museLoop(ctx, museSvc, cfg)
 	}
@@ -455,8 +455,8 @@ func museNudgeLoop(ctx context.Context, m *muse.Service) {
 	}
 }
 
-func retentionLoop(ctx context.Context, st store.Store, cfg *config.Config, resSvc *resources.Service, mcpSrv *mcpgateway.Server) {
-	r := retention.New(st, retention.Policy{
+func retentionLoop(ctx context.Context, st store.Store, cfg *config.Config, resSvc *resources.Service, mcpSrv *mcpgateway.Server, museSvc *muse.Service) {
+	policy := retention.Policy{
 		MessageTTLDays:         cfg.MessageTTLDays,
 		PeerPruneAfterDays:     cfg.PeerPruneAfterDays,
 		AuditRetentionDays:     cfg.AuditRetentionDays,
@@ -464,7 +464,13 @@ func retentionLoop(ctx context.Context, st store.Store, cfg *config.Config, resS
 		AgentLogMaxRowsPerPeer: cfg.AgentLogMaxRowsPerPeer,
 		PermissionTTLSecs:      cfg.PermissionTTLSecs,
 		DataDir:                cfg.DataDir,
-	})
+	}
+	if museSvc != nil {
+		// Pruning deletes muse_accounts from the store; route it through the
+		// Muse service so an admitted decision cannot dispatch afterwards.
+		policy.PeerPruner = museSvc.PrunePeers
+	}
+	r := retention.New(st, policy)
 	t := time.NewTicker(6 * time.Hour)
 	defer t.Stop()
 	runPass := func() {

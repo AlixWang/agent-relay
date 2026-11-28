@@ -374,6 +374,10 @@ type Store interface {
 	GetMuseAccount(id string) (*MuseAccount, error)
 	GetMuseAccountByPeer(peerID string) (*MuseAccount, error)
 	ListMuseAccounts() ([]*MuseAccount, error)
+	// ListMuseAccountsForPeerPrune lists the Muse accounts that PrunePeers
+	// would delete for the same cutoff. The Muse service uses it to invalidate
+	// approval dispatch before the retention transaction commits.
+	ListMuseAccountsForPeerPrune(olderThan int64) ([]*MuseAccount, error)
 	SaveMuseAccount(a *MuseAccount) error
 	// SetMuseChatAccess writes the direct-chat administrator switch and its
 	// audit row atomically. enabled_at/by reuse the legacy consent columns.

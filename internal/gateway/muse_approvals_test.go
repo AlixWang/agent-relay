@@ -281,3 +281,83 @@ func containsAll(s string, parts ...string) bool {
 	}
 	return true
 }
+
+// blockingApprovalMock blocks approval list GETs so a decision can be held
+// between its admission read and dispatch while the admin deletes the peer.
+type blockingApprovalMock struct {
+	gatewayApprovalMock
+	block   atomic.Bool
+	seen    chan struct{}
+	release chan struct{}
+}
+
+func (m *blockingApprovalMock) handler(req musetest.Request) musetest.Response {
+	if m.block.Load() && req.Verb == "GET" && req.Path == "/approvals" {
+		select {
+		case m.seen <- struct{}{}:
+		default:
+		}
+		<-m.release
+	}
+	return m.gatewayApprovalMock.handler(req)
+}
+
+// Round-2 HIGH 2: the admin delete route removes muse_accounts, so it must
+// coordinate with approval dispatch. A decision blocked in its list fetch must
+// not send POST /decide after the delete returns.
+func TestMuseApprovalDecisionRejectedAfterPeerDeletion(t *testing.T) {
+	f := newFixture(t)
+	_, srv := newFakeMuseAPI(t)
+	svc, noise := f.enableMuseChatNoise(t, srv.URL)
+	mock := &blockingApprovalMock{
+		seen:    make(chan struct{}, 8),
+		release: make(chan struct{}),
+	}
+	noise.SetHandler(mock.handler)
+	f.registerPeer(t, "alice", "muse")
+	admin := f.adminLogin(t)
+	acct := f.authorizeMuse(t, admin, "alice", "alice@example.com")
+	id := acct["id"].(string)
+	if code, out := f.doAuth(t, "POST", "/admin/muse/accounts/"+id+"/chat-access",
+		map[string]any{"enabled": true}, admin); code != 200 {
+		t.Fatalf("chat access: %d %+v", code, out)
+	}
+	if code, out := f.doAuth(t, "POST", "/admin/muse/accounts/"+id+"/approval-access",
+		map[string]any{"enabled": true}, admin); code != 200 {
+		t.Fatalf("approval access: %d %+v", code, out)
+	}
+	chatID := startGatewayApprovalChat(t, f, admin, "alice")
+
+	mock.block.Store(true)
+	decisionCode := make(chan int, 1)
+	go func() {
+		code, _ := f.doAuth(t, "POST", "/admin/muse/chat/"+chatID+"/approvals/ap_1/decide",
+			map[string]string{"decision": "deny"}, admin)
+		decisionCode <- code
+	}()
+	select {
+	case <-mock.seen:
+	case <-time.After(3 * time.Second):
+		t.Fatal("approval read never blocked")
+	}
+
+	code, out := f.doAuth(t, "DELETE", "/admin/peers/alice", nil, admin)
+	if code != 200 {
+		t.Fatalf("delete peer: %d %+v", code, out)
+	}
+	close(mock.release)
+	select {
+	case code := <-decisionCode:
+		if code == 200 {
+			t.Fatal("decision succeeded after its peer was deleted")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("decision did not return after peer deletion")
+	}
+	if n := mock.decideCalls.Load(); n != 0 {
+		t.Fatalf("deleted peer reached upstream decide %d time(s)", n)
+	}
+	if _, err := svc.Get(id); err == nil {
+		t.Fatal("muse account survived the coordinated peer deletion")
+	}
+}

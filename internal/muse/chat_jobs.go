@@ -186,6 +186,9 @@ type ChatJob struct {
 	session chatSession
 	cancel  context.CancelFunc
 	done    chan struct{}
+	// nowFn applies approval expiry when a cached snapshot is served. It is
+	// the Service clock in production; nil falls back to time.Now.
+	nowFn func() time.Time
 }
 
 type chatIdem struct {
@@ -340,7 +343,7 @@ func (s *Service) StartChat(ctx context.Context, req ChatStartRequest) (*ChatJob
 		Budget:      budget, Text: text, TextHash: hash, NodeID: chatNodeID(account.ID),
 		RequestID: requestID, Actor: actor, CreatedAt: now.Unix(),
 		Status: ChatStatusPreparing, Updated: now.Unix(),
-		cancel: hardCancel, done: make(chan struct{}),
+		cancel: hardCancel, done: make(chan struct{}), nowFn: s.now,
 	}
 	job.TextLen = len([]rune(text))
 	if sessionID != "" {

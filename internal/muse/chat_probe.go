@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -92,6 +93,31 @@ func callApprovalsService(ctx context.Context, sess chatProbeSession, timeout ti
 // A 2xx only means the request was accepted. The caller must re-run the list
 // (and watch history) to see whether the decision took effect.
 func probeDecideOnSession(ctx context.Context, sess chatProbeSession, approvalID, decision, variant string) (*ChatProbeResult, error) {
+	return probeDecideOnSessionNotify(ctx, sess, approvalID, decision, variant, nil)
+}
+
+// chatWriteNotifySession is implemented by the live chat session. onWrite is
+// invoked exactly once after the encrypted request frame has been handed to
+// the WebSocket (the POST has started) and before the response is awaited; the
+// decision path uses it to release job.mu only at that point.
+type chatWriteNotifySession interface {
+	serviceCallNotify(ctx context.Context, service int, verb, path string, body []byte, onWrite func()) (*appResponse, error)
+}
+
+// probeDecideOnSessionNotify is probeDecideOnSession with a write-start hook.
+// onWrite is guaranteed to be called exactly once on every return path, so a
+// caller holding a lock for the final check can release it safely.
+func probeDecideOnSessionNotify(ctx context.Context, sess chatProbeSession, approvalID, decision, variant string, onWrite func()) (*ChatProbeResult, error) {
+	var once sync.Once
+	notify := func() {
+		once.Do(func() {
+			if onWrite != nil {
+				onWrite()
+			}
+		})
+	}
+	defer notify()
+
 	approvalID = strings.TrimSpace(approvalID)
 	if !chatApprovalIDPattern.MatchString(approvalID) {
 		return nil, admissionErr(400, "invalid_approval_id", 0)
@@ -123,7 +149,14 @@ func probeDecideOnSession(ctx context.Context, sess chatProbeSession, approvalID
 	cctx, cancel := context.WithTimeout(ctx, chatProbeTimeout)
 	defer cancel()
 	path := fmt.Sprintf(chatProbeDecidePath, url.PathEscape(approvalID))
-	resp, err := sess.serviceCall(cctx, chatProbeService, http.MethodPost, path, body)
+	var resp *appResponse
+	var err error
+	if notifySess, ok := sess.(chatWriteNotifySession); ok {
+		resp, err = notifySess.serviceCallNotify(cctx, chatProbeService, http.MethodPost, path, body, notify)
+	} else {
+		notify()
+		resp, err = sess.serviceCall(cctx, chatProbeService, http.MethodPost, path, body)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -134,6 +134,28 @@ func (s *sqliteStore) GetMuseAccountByPeer(peerID string) (*MuseAccount, error) 
 	return a, nil
 }
 
+// ListMuseAccountsForPeerPrune returns exactly the Muse accounts that
+// PrunePeers will delete for this cutoff (same "last_seen>0 && last_seen<"
+// predicate). It is read-only and runs before the pruning transaction.
+func (s *sqliteStore) ListMuseAccountsForPeerPrune(olderThan int64) ([]*MuseAccount, error) {
+	rows, err := s.db.Query(`SELECT `+museAccountColumns+` FROM muse_accounts
+		WHERE peer_id IN (SELECT id FROM peers WHERE last_seen>0 AND last_seen<?)
+		ORDER BY peer_id`, olderThan)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*MuseAccount{}
+	for rows.Next() {
+		a, err := scanMuseAccount(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
 func (s *sqliteStore) ListMuseAccounts() ([]*MuseAccount, error) {
 	rows, err := s.db.Query(`SELECT ` + museAccountColumns + ` FROM muse_accounts ORDER BY peer_id`)
 	if err != nil {
