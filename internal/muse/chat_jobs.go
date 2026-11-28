@@ -190,6 +190,11 @@ type ChatJob struct {
 	session chatSession
 	cancel  context.CancelFunc
 	done    chan struct{}
+	// approvalSessionHolds counts in-flight approval confirmers that still
+	// need the job's live session after the worker ends. When the last hold
+	// is released on a terminal job, that confirmer closes the session and
+	// cancels the job context. Guarded by mu.
+	approvalSessionHolds int
 	// nowFn applies approval expiry when a cached snapshot is served. It is
 	// the Service clock in production; nil falls back to time.Now.
 	nowFn func() time.Time
@@ -701,11 +706,12 @@ func (s *Service) chatLeaseActive(accountID string) bool {
 
 func (s *Service) runChatWorker(ctx context.Context, job *ChatJob) {
 	defer func() {
-		job.mu.Lock()
-		sess := job.session
-		job.session = nil
-		cancel := job.cancel
-		job.mu.Unlock()
+		// The approval confirmer may still need the live connection after the
+		// job ends: a decision commonly unblocks the job, which replies within
+		// seconds while the first confirmation poll is still 10s away. In that
+		// case detachSession leaves ownership with the confirmer, who closes
+		// the session and cancels this context when it finishes.
+		sess, cancel := job.detachSession()
 		if sess != nil {
 			sess.Close()
 		}
@@ -1556,10 +1562,71 @@ func (j *ChatJob) setSession(sess chatSession) {
 	j.mu.Unlock()
 }
 
+// holdSessionForApproval registers a confirmer before its goroutine starts.
+// The worker must not close the connection while the hold is outstanding, so
+// a job that replies seconds after the decision can still be checked against
+// upstream once the confirmer's first poll runs.
+func (j *ChatJob) holdSessionForApproval() {
+	j.mu.Lock()
+	j.approvalSessionHolds++
+	j.mu.Unlock()
+}
+
+// detachSession is the worker's teardown. It returns the session and cancel
+// func the worker must own, or nils when an approval confirmer holds the
+// session: in that case the last releaseSessionForApproval closes it and
+// cancels the context. This keeps terminal jobs from tearing down the one
+// connection the confirmation window still needs.
+func (j *ChatJob) detachSession() (chatSession, context.CancelFunc) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.approvalSessionHolds > 0 {
+		return nil, nil
+	}
+	sess := j.session
+	j.session = nil
+	return sess, j.cancel
+}
+
+// releaseSessionForApproval drops one confirmer's hold. On a terminal job it
+// closes the retained session and cancels the worker context once the last
+// confirmer finishes; while the job is still running, the worker keeps
+// ownership and closes the session itself.
+func (j *ChatJob) releaseSessionForApproval() {
+	j.mu.Lock()
+	if j.approvalSessionHolds > 0 {
+		j.approvalSessionHolds--
+	}
+	if j.approvalSessionHolds > 0 || !isChatTerminal(j.Status) {
+		j.mu.Unlock()
+		return
+	}
+	sess := j.session
+	j.session = nil
+	cancel := j.cancel
+	j.mu.Unlock()
+	if sess != nil {
+		sess.Close()
+	}
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func (j *ChatJob) currentSession() chatSession {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	return j.session
+}
+
+// terminalWithoutSession reports that the job ended and its connection is
+// already gone. A confirmer cannot establish upstream evidence in that state;
+// this is the fallback race when the hold was acquired after the worker
+// detached the session.
+func (j *ChatJob) terminalWithoutSession() bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return isChatTerminal(j.Status) && j.session == nil
 }
 
 func (j *ChatJob) setBaseline(seq int64) {

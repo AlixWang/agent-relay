@@ -1598,41 +1598,194 @@ func TestChatApprovalExpiredIsReadOnlyAndRejected(t *testing.T) {
 	}
 }
 
-func TestChatApprovalConfirmerDoesNotOverwriteTerminalState(t *testing.T) {
+// A decision commonly unblocks the job, which replies and ends within
+// seconds. The confirmer's first poll is 10s away, so the terminal job must
+// not make it return: it still has to publish confirmed when upstream shows
+// the approval resolved.
+func TestChatApprovalConfirmerConfirmsAfterTerminalJob(t *testing.T) {
 	env := newChatTestEnv(t)
 	env.enableApprovalAccess(t)
 	oldEvery, oldWindow := chatApprovalConfirmEvery, chatApprovalConfirmWindow
-	chatApprovalConfirmEvery, chatApprovalConfirmWindow = 20*time.Millisecond, time.Second
+	chatApprovalConfirmEvery, chatApprovalConfirmWindow = 20*time.Millisecond, 300*time.Millisecond
 	t.Cleanup(func() {
+		waitApprovalWorkers(t, env.svc)
 		chatApprovalConfirmEvery, chatApprovalConfirmWindow = oldEvery, oldWindow
 	})
+	sess := &fakeChatSession{resolvedSID: "sid_main"}
+	sess.serviceFn = func(_ int, verb, path string, _ []byte) (*appResponse, error) {
+		if verb == http.MethodGet && path == "/approvals" {
+			// The decision left the pending list.
+			return &appResponse{Status: 200, Body: approvalsBody(), EndBody: true}, nil
+		}
+		return &appResponse{Status: 200, Body: []byte(`{}`), EndBody: true}, nil
+	}
 	job := &ChatJob{
-		ID: "mc_conf_terminal", AccountID: env.account.ID, PeerID: "alice",
-		Status: ChatStatusWaiting, CreatedAt: env.svc.now().Unix(),
+		ID: "mc_conf_terminal_yes", AccountID: env.account.ID, PeerID: "alice",
+		Status: ChatStatusReplied, CreatedAt: env.svc.now().Unix(), session: sess,
+		Reply: &ChatReply{Seq: 12, Text: "done"},
 		approvals: []ChatApprovalView{{
 			ApprovalID: "ap_1", Status: "pending", State: chatApprovalStateSubmitted,
 			Association: "round",
 		}},
 	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		env.svc.confirmApprovalDecision(job, "ap_1", "deny", 0, env.svc.approvalGeneration(env.account.ID))
-	}()
-	time.Sleep(10 * time.Millisecond)
-	job.mu.Lock()
-	job.Status = ChatStatusTimeout
-	job.mu.Unlock()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("terminal confirmer did not stop")
-	}
+	env.svc.startApprovalConfirmer(job, "ap_1", "deny", env.svc.approvalGeneration(env.account.ID), 11)
+	waitApprovalWorkers(t, env.svc)
 
+	v := job.approvalByID("ap_1")
+	if v == nil || v.State != chatApprovalStateConfirmed {
+		t.Fatalf("terminal job did not reach confirmed: %+v", v)
+	}
+	if !v.StatusChanged || v.AgentContinued != "yes" {
+		t.Fatalf("confirmed card lost its evidence: %+v", v)
+	}
+	if !sess.closed {
+		t.Fatal("confirmer did not close the retained session")
+	}
+}
+
+// The same fast job end must also reach unconfirmed, not stay at submitted,
+// when the approval is still pending at the end of the window.
+func TestChatApprovalConfirmerUnconfirmsAfterTerminalJob(t *testing.T) {
+	env := newChatTestEnv(t)
+	env.enableApprovalAccess(t)
+	oldEvery, oldWindow := chatApprovalConfirmEvery, chatApprovalConfirmWindow
+	chatApprovalConfirmEvery, chatApprovalConfirmWindow = 20*time.Millisecond, 150*time.Millisecond
+	t.Cleanup(func() {
+		waitApprovalWorkers(t, env.svc)
+		chatApprovalConfirmEvery, chatApprovalConfirmWindow = oldEvery, oldWindow
+	})
+	sess := &fakeChatSession{resolvedSID: "sid_main"}
+	sess.serviceFn = func(_ int, verb, path string, _ []byte) (*appResponse, error) {
+		if verb == http.MethodGet && path == "/approvals" {
+			rec := approvalRecord("ap_1")
+			return &appResponse{Status: 200, Body: approvalsBody(rec), EndBody: true}, nil
+		}
+		return &appResponse{Status: 200, Body: []byte(`{}`), EndBody: true}, nil
+	}
+	job := &ChatJob{
+		ID: "mc_conf_terminal_no", AccountID: env.account.ID, PeerID: "alice",
+		Status: ChatStatusReplied, CreatedAt: env.svc.now().Unix(), session: sess,
+		Reply: &ChatReply{Seq: 12, Text: "done"},
+		approvals: []ChatApprovalView{{
+			ApprovalID: "ap_1", Status: "pending", State: chatApprovalStateSubmitted,
+			Association: "round",
+		}},
+	}
+	env.svc.startApprovalConfirmer(job, "ap_1", "deny", env.svc.approvalGeneration(env.account.ID), 11)
+	waitApprovalWorkers(t, env.svc)
+
+	v := job.approvalByID("ap_1")
+	if v == nil || v.State != chatApprovalStateUnconfirmed {
+		t.Fatalf("terminal job did not reach unconfirmed: %+v", v)
+	}
+	if v.StatusChanged {
+		t.Fatalf("unconfirmed card claims the status changed: %+v", v)
+	}
+}
+
+// The terminal-write fix must not weaken the original guard: a card already
+// confirmed is never replaced, including by an unconfirmed result.
+func TestChatApprovalConfirmerNeverOverwritesConfirmed(t *testing.T) {
+	env := newChatTestEnv(t)
+	env.enableApprovalAccess(t)
+	oldEvery, oldWindow := chatApprovalConfirmEvery, chatApprovalConfirmWindow
+	chatApprovalConfirmEvery, chatApprovalConfirmWindow = 20*time.Millisecond, 100*time.Millisecond
+	t.Cleanup(func() {
+		waitApprovalWorkers(t, env.svc)
+		chatApprovalConfirmEvery, chatApprovalConfirmWindow = oldEvery, oldWindow
+	})
+	sess := &fakeChatSession{resolvedSID: "sid_main"}
+	sess.serviceFn = func(_ int, verb, path string, _ []byte) (*appResponse, error) {
+		if verb == http.MethodGet && path == "/approvals" {
+			rec := approvalRecord("ap_1")
+			return &appResponse{Status: 200, Body: approvalsBody(rec), EndBody: true}, nil
+		}
+		return &appResponse{Status: 200, Body: []byte(`{}`), EndBody: true}, nil
+	}
+	job := &ChatJob{
+		ID: "mc_conf_guard", AccountID: env.account.ID, PeerID: "alice",
+		Status: ChatStatusTimeout, CreatedAt: env.svc.now().Unix(), session: sess,
+		Reply: &ChatReply{Seq: 12, Text: "done"},
+		approvals: []ChatApprovalView{{
+			ApprovalID: "ap_1", Status: "pending", State: chatApprovalStateConfirmed,
+			Association: "round", Decision: "deny", StatusChanged: true,
+			AgentContinued: "yes",
+		}},
+	}
+	env.svc.startApprovalConfirmer(job, "ap_1", "deny", env.svc.approvalGeneration(env.account.ID), 11)
+	waitApprovalWorkers(t, env.svc)
+
+	v := job.approvalByID("ap_1")
+	if v == nil || v.State != chatApprovalStateConfirmed {
+		t.Fatalf("confirmer downgraded a confirmed card: %+v", v)
+	}
+	if !v.StatusChanged || v.AgentContinued != "yes" || v.Decision != "deny" {
+		t.Fatalf("confirmed card fields were rewritten: %+v", v)
+	}
+}
+
+// Worker teardown hands the live session to an outstanding confirmer instead
+// of closing it. This is what lets the post-terminal poll above reach
+// upstream; the last release closes the connection.
+func TestChatApprovalConfirmerRetainsSessionAfterWorkerDetach(t *testing.T) {
+	env := newChatTestEnv(t)
+	env.enableApprovalAccess(t)
+	oldEvery, oldWindow := chatApprovalConfirmEvery, chatApprovalConfirmWindow
+	chatApprovalConfirmEvery, chatApprovalConfirmWindow = 20*time.Millisecond, 500*time.Millisecond
+	t.Cleanup(func() {
+		waitApprovalWorkers(t, env.svc)
+		chatApprovalConfirmEvery, chatApprovalConfirmWindow = oldEvery, oldWindow
+	})
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var once sync.Once
+	sess := &fakeChatSession{resolvedSID: "sid_main"}
+	sess.serviceFn = func(_ int, verb, path string, _ []byte) (*appResponse, error) {
+		if verb == http.MethodGet && path == "/approvals" {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-release
+			return &appResponse{Status: 200, Body: approvalsBody(), EndBody: true}, nil
+		}
+		return &appResponse{Status: 200, Body: []byte(`{}`), EndBody: true}, nil
+	}
+	job := &ChatJob{
+		ID: "mc_conf_hold", AccountID: env.account.ID, PeerID: "alice",
+		Status: ChatStatusWaiting, CreatedAt: env.svc.now().Unix(), session: sess,
+		approvals: []ChatApprovalView{{
+			ApprovalID: "ap_1", Status: "pending", State: chatApprovalStateSubmitted,
+			Association: "round",
+		}},
+	}
+	env.svc.startApprovalConfirmer(job, "ap_1", "deny", env.svc.approvalGeneration(env.account.ID), 11)
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("confirmer never used the retained session")
+	}
+	// Model the worker's teardown after a quick reply. The hold acquired by
+	// startApprovalConfirmer must keep the session alive.
 	job.mu.Lock()
-	defer job.mu.Unlock()
-	if len(job.approvals) != 1 || job.approvals[0].State != chatApprovalStateSubmitted {
-		t.Fatalf("terminal confirmer overwrote the frozen card: %+v", job.approvals)
+	job.Status = ChatStatusReplied
+	job.Reply = &ChatReply{Seq: 12, Text: "done"}
+	job.mu.Unlock()
+	if got, cancel := job.detachSession(); got != nil || cancel != nil {
+		t.Fatalf("worker closed session while a confirmer held it: %v", got)
+	}
+	if job.currentSession() != sess || sess.closed {
+		t.Fatal("session was not retained for the confirmation window")
+	}
+	once.Do(func() { close(release) })
+	waitApprovalWorkers(t, env.svc)
+
+	v := job.approvalByID("ap_1")
+	if v == nil || v.State != chatApprovalStateConfirmed {
+		t.Fatalf("confirmer did not confirm through the retained session: %+v", v)
+	}
+	if !sess.closed {
+		t.Fatal("last confirmer release did not close the retained session")
 	}
 }
 

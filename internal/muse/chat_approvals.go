@@ -1508,7 +1508,9 @@ var approvalConfirmerStartHook func(job *ChatJob, baseSeq int64)
 // sequence captured synchronously at decision dispatch (under job.mu), not
 // read inside the goroutine. A history poll that records the first
 // post-decision tool event before this goroutine is scheduled therefore cannot
-// move the baseline.
+// move the baseline. The session hold is also taken synchronously: the job may
+// reply and end before the first poll, so the worker must hand the connection
+// to the confirmer instead of closing it.
 func (s *Service) startApprovalConfirmer(job *ChatJob, approvalID, decision string, gen uint64, baseSeq int64) {
 	if job == nil {
 		return
@@ -1516,9 +1518,11 @@ func (s *Service) startApprovalConfirmer(job *ChatJob, approvalID, decision stri
 	if approvalConfirmerStartHook != nil {
 		approvalConfirmerStartHook(job, baseSeq)
 	}
+	job.holdSessionForApproval()
 	s.approvalConfirms.Add(1)
 	go func() {
 		defer s.approvalConfirms.Done()
+		defer job.releaseSessionForApproval()
 		s.confirmApprovalDecision(job, approvalID, decision, baseSeq, gen)
 	}()
 }
@@ -1535,22 +1539,36 @@ func (s *Service) approvalGrantMatches(accountID string, gen uint64) bool {
 // confirmApprovalDecision re-reads the approval state and history for up to the
 // 30s confirmation window. A 2xx alone never becomes "confirmed": the card
 // shows confirmed only when the approval left pending AND the agent produced a
-// new assistant/tool event. Otherwise it stays unconfirmed.
+// new assistant/tool event. Otherwise it ends unconfirmed.
+//
+// A terminal job no longer ends the loop early. The common outcome of a
+// decision is that it unblocks the job and the job replies within seconds,
+// before the confirmer's first 10s poll. The session hold taken by
+// startApprovalConfirmer keeps the upstream connection alive for this window,
+// so the final confirmed/unconfirmed write still has real evidence behind it;
+// the last poll failing or the approval still pending at the deadline yields
+// unconfirmed rather than leaving the card at submitted.
 func (s *Service) confirmApprovalDecision(job *ChatJob, approvalID, decision string, baseSeq int64, gen uint64) {
 	deadline := time.Now().Add(chatApprovalConfirmWindow)
 	statusChanged := false
 	continued := "unknown"
 	for {
-		// A terminal job freezes the card at its last known state. Returning
-		// without the final write is required: an unconditional unconfirmed
-		// write here would overwrite submitted/confirmed after the job ended.
-		if isChatTerminal(job.statusValue()) {
-			return
-		}
 		// A revoke/regrant/rebind stops confirmation work that was admitted
 		// under an older grant. The account row may even be gone.
 		if !s.approvalGrantMatches(job.AccountID, gen) {
 			return
+		}
+		// A user cancellation is an explicit stop. Finalize from whatever
+		// evidence was already collected instead of keeping the connection
+		// open for the rest of the window.
+		if job.cancelRequested() {
+			break
+		}
+		// The job ended and its connection is already gone (the hold lost a
+		// race with worker teardown). No upstream re-read can establish
+		// confirmation now, so fail closed immediately.
+		if job.terminalWithoutSession() {
+			break
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
@@ -1562,11 +1580,14 @@ func (s *Service) confirmApprovalDecision(job *ChatJob, approvalID, decision str
 		}
 		timer := time.NewTimer(wait)
 		<-timer.C
-		if isChatTerminal(job.statusValue()) {
-			return
-		}
 		if !s.approvalGrantMatches(job.AccountID, gen) {
 			return
+		}
+		if job.cancelRequested() {
+			break
+		}
+		if job.terminalWithoutSession() {
+			break
 		}
 		remaining = time.Until(deadline)
 		if remaining <= 0 {
@@ -1626,7 +1647,9 @@ func (s *Service) confirmApprovalDecision(job *ChatJob, approvalID, decision str
 		state = chatApprovalStateConfirmed
 	}
 	// Publication is coordinated with revocation and validates the original
-	// grant; terminal check + write are one atomic operation under job.mu.
+	// grant; the final write may follow a terminal job (that is the case this
+	// loop exists for), but finalizeApprovalState refuses to replace a card
+	// that is already confirmed.
 	s.approvalGate.RLock()
 	defer s.approvalGate.RUnlock()
 	enabled, current := s.approvalAccess(job.AccountID)
@@ -2214,24 +2237,30 @@ func (j *ChatJob) updateApprovalState(approvalID, state, decision string, status
 	j.updateApprovalStateLocked(approvalID, state, decision, statusChanged, continued)
 }
 
-// finalizeApprovalState publishes the confirmation result only if the job is
-// still nonterminal. The terminal check and the write share one job-lock
-// critical section, so a job finishing at the same instant cannot have its
-// frozen card overwritten with unconfirmed.
+// finalizeApprovalState publishes the confirmation result even after the job
+// reached a terminal status: a decision commonly unblocks the job and the job
+// replies within seconds, before the first poll, so leaving the card frozen at
+// submitted is exactly the case this write fixes. The write is atomic with the
+// job lock, and updateApprovalStateLocked refuses to replace a confirmed card,
+// so no later unconfirmed (or any other) write can downgrade it.
 func (j *ChatJob) finalizeApprovalState(approvalID, state, decision string, statusChanged bool, continued string) bool {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if isChatTerminal(j.Status) || j.Canceled {
-		return false
-	}
-	j.updateApprovalStateLocked(approvalID, state, decision, statusChanged, continued)
-	return true
+	return j.updateApprovalStateLocked(approvalID, state, decision, statusChanged, continued)
 }
 
-func (j *ChatJob) updateApprovalStateLocked(approvalID, state, decision string, statusChanged bool, continued string) {
+// updateApprovalStateLocked applies a transition to an existing card and
+// reports whether it wrote. A confirmed card is immutable: every later caller
+// (the confirmer and the decision paths) is refused here, under the same lock
+// that would perform the write, so "confirmed" can never be downgraded or
+// rewritten.
+func (j *ChatJob) updateApprovalStateLocked(approvalID, state, decision string, statusChanged bool, continued string) bool {
 	for i := range j.approvals {
 		if j.approvals[i].ApprovalID != approvalID {
 			continue
+		}
+		if j.approvals[i].State == chatApprovalStateConfirmed {
+			return false
 		}
 		j.approvals[i].State = state
 		if decision != "" {
@@ -2244,8 +2273,9 @@ func (j *ChatJob) updateApprovalStateLocked(approvalID, state, decision string, 
 		if state != chatApprovalStatePending {
 			j.approvals[i].Actionable = false
 		}
-		return
+		return true
 	}
+	return false
 }
 
 func (j *ChatJob) approvalByID(approvalID string) *ChatApprovalView {
