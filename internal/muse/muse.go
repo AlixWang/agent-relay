@@ -155,6 +155,10 @@ type Account struct {
 	LastChatAt     int64  `json:"last_chat_at"`
 	LastChatStatus string `json:"last_chat_status,omitempty"`
 
+	// ApprovalEnabled is the per-member console approval switch (D6). It is
+	// independent of chat_enabled and defaults to false.
+	ApprovalEnabled bool `json:"approval_enabled"`
+
 	AuthorizedAt int64 `json:"authorized_at"`
 	UpdatedAt    int64 `json:"updated_at"`
 }
@@ -260,6 +264,12 @@ type Service struct {
 	chatPerMin   map[string][]int64
 	chatPerHour  map[string][]int64
 	chatGlobal   []int64
+
+	// approvalMu/approvalDeciding serialise decisions per account+approval;
+	// they are independent of chatMu so a slow upstream decide cannot block
+	// polling or the console.
+	approvalMu       sync.Mutex
+	approvalDeciding map[string]bool
 
 	// chatOpen is nil in production (the Service is its own gateway). Unit
 	// tests replace it with a fake session so the orchestration state machine
@@ -381,6 +391,7 @@ func New(st store.Store, opt Options) (*Service, error) {
 		chatRuntime:       opt.DirectChatEnabled,
 		chatPerMin:        map[string][]int64{},
 		chatPerHour:       map[string][]int64{},
+		approvalDeciding:  map[string]bool{},
 	}
 	s.verifyWake = s.verifyNoise
 	if created {
@@ -499,14 +510,20 @@ func (s *Service) Reauthorize(ctx context.Context, id, cookieInput string) (*Acc
 	// administrator access grant does not transfer; the operator must grant
 	// it again (one click in the console).
 	wasChatEnabled := a.ChatEnabled
+	wasApprovalEnabled := a.ApprovalEnabled
 	a.ChatEnabled = false
 	a.ChatEnabledAt = 0
 	a.ChatEnabledBy = ""
+	a.ApprovalEnabled = false
 	if err := s.st.SaveMuseAccount(a); err != nil {
 		return nil, err
 	}
 	if wasChatEnabled {
 		s.auditChatAccessReset(a, "reauthorized", now)
+	}
+	if wasApprovalEnabled {
+		s.auditApprovalAccessReset(a, "reauthorized", now)
+		s.clearApprovalsForAccount(a.ID)
 	}
 	s.recordRetry(a.ID, res)
 	go s.cancelChatsForAccount(a.ID, "reauthorized")
@@ -560,11 +577,13 @@ func (s *Service) Update(id string, label, peerID *string, autoWake, enabled *bo
 		a.Enabled = *enabled
 	}
 	wasChatEnabled := a.ChatEnabled
+	wasApprovalEnabled := a.ApprovalEnabled
 	if peerChanged {
 		// Access is bound to a person, not to the account row.
 		a.ChatEnabled = false
 		a.ChatEnabledAt = 0
 		a.ChatEnabledBy = ""
+		a.ApprovalEnabled = false
 	}
 	a.UpdatedAt = s.now().Unix()
 	if err := s.st.SaveMuseAccount(a); err != nil {
@@ -572,6 +591,10 @@ func (s *Service) Update(id string, label, peerID *string, autoWake, enabled *bo
 	}
 	if peerChanged && wasChatEnabled {
 		s.auditChatAccessReset(a, "peer_changed", a.UpdatedAt)
+	}
+	if peerChanged && wasApprovalEnabled {
+		s.auditApprovalAccessReset(a, "peer_changed", a.UpdatedAt)
+		s.clearApprovalsForAccount(a.ID)
 	}
 	// An account disable must stop an in-flight dialogue as well as future
 	// ones. Cancel runs in its own goroutine: this update still holds opMu,
@@ -1356,8 +1379,8 @@ func (s *Service) toAccount(a *store.MuseAccount) *Account {
 		LastWakeError: a.LastWakeError, LastWakeState: a.LastWakeState,
 		AutoWake: a.AutoWake, Enabled: a.Enabled,
 		ChatEnabled: a.ChatEnabled, ChatEnabledAt: a.ChatEnabledAt,
-		ChatEnabledBy: a.ChatEnabledBy,
-		LastChatAt:    a.LastChatAt, LastChatStatus: a.LastChatStatus,
+		ChatEnabledBy: a.ChatEnabledBy, ApprovalEnabled: a.ApprovalEnabled,
+		LastChatAt: a.LastChatAt, LastChatStatus: a.LastChatStatus,
 		AuthorizedAt: a.AuthorizedAt, UpdatedAt: a.UpdatedAt,
 	}
 	v.CookiesExp = parseCookiesExp(a.CookiesExp)

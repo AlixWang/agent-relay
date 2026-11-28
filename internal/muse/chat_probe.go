@@ -56,13 +56,26 @@ func (s *Service) ProbeApprovals(ctx context.Context, chatID string) (*ChatProbe
 	if err != nil {
 		return nil, err
 	}
-	cctx, cancel := context.WithTimeout(ctx, chatProbeTimeout)
-	defer cancel()
-	resp, err := sess.serviceCall(cctx, chatProbeService, http.MethodGet, chatProbeApprovals, nil)
+	resp, err := callApprovalsService(ctx, sess, chatProbeTimeout)
 	if err != nil {
 		return nil, err
 	}
 	return &ChatProbeResult{Service: chatProbeService, Status: resp.Status, Body: resp.Body}, nil
+}
+
+// callApprovalsService issues the one documented approvals list call on
+// sentinel service 1. It is shared by the hidden probe and the waiting-job
+// poller, so the wire path can never drift between them.
+func callApprovalsService(ctx context.Context, sess chatProbeSession, timeout time.Duration) (*appResponse, error) {
+	if sess == nil {
+		return nil, ErrChatNotActive
+	}
+	if timeout <= 0 {
+		timeout = chatProbeTimeout
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return sess.serviceCall(cctx, chatProbeService, http.MethodGet, chatProbeApprovals, nil)
 }
 
 // ProbeDecide runs one P2 step. decision must be deny or allow_once;

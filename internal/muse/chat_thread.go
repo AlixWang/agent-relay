@@ -16,6 +16,7 @@ import (
 // Text is the operator's already-sent message; reply text stays in Reply.
 type ChatThreadJob struct {
 	ChatID       string     `json:"chat_id"`
+	AccountID    string     `json:"account_id"`
 	Status       string     `json:"status"`
 	Session      string     `json:"session"`
 	Visibility   string     `json:"visibility"`
@@ -34,6 +35,10 @@ type ChatThreadJob struct {
 	DeadlineAt   int64      `json:"deadline_at"`
 	CreatedAt    int64      `json:"created_at"`
 	UpdatedAt    int64      `json:"updated_at"`
+	// Approvals is the metadata-only snapshot from the in-memory job. It is
+	// retained after the job reaches a terminal state so the console can
+	// freeze the card instead of making it disappear.
+	Approvals []ChatApprovalView `json:"approvals"`
 }
 
 // ChatThreadView is the page payload. retention_secs is the only history
@@ -118,12 +123,13 @@ func (j *ChatJob) threadView() ChatThreadJob {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	v := ChatThreadJob{
-		ChatID: j.ID, Status: j.Status, Session: j.SessionID, Visibility: j.Visibility,
+		ChatID: j.ID, AccountID: j.AccountID, Status: j.Status, Session: j.SessionID, Visibility: j.Visibility,
 		Text: j.Text, Reply: j.Reply, PartialText: j.Partial, PartialDraft: j.Draft,
 		Warnings: append([]string(nil), j.Warnings...), Confidence: j.Conf,
 		Error: j.Err, Cancel: j.Cancel, BudgetSecs: int(j.Budget / time.Second),
 		UserSeq: j.UserSeq, SentAt: j.SentAt, ConfirmedAt: j.Confirm,
 		DeadlineAt: j.Deadline, CreatedAt: j.CreatedAt, UpdatedAt: j.Updated,
+		Approvals: j.approvalViewsLocked(),
 	}
 	if v.Warnings == nil {
 		v.Warnings = []string{}

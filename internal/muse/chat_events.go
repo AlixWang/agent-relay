@@ -26,14 +26,18 @@ type chatHistoryResponse struct {
 }
 
 type chatEvent struct {
-	EventName        string      `json:"event_name"`
-	Seq              int64       `json:"seq"`
-	MessageID        string      `json:"message_id"`
-	Role             string      `json:"role"`
-	OccurredAtMS     int64       `json:"occurred_at_ms"`
-	DisplayTextAtMS  int64       `json:"display_text_updated_at_ms"`
-	ReplyToMessageID string      `json:"reply_to_message_id"`
-	Payload          chatPayload `json:"payload"`
+	EventName        string `json:"event_name"`
+	Seq              int64  `json:"seq"`
+	MessageID        string `json:"message_id"`
+	Role             string `json:"role"`
+	OccurredAtMS     int64  `json:"occurred_at_ms"`
+	DisplayTextAtMS  int64  `json:"display_text_updated_at_ms"`
+	ReplyToMessageID string `json:"reply_to_message_id"`
+	// ToolCallID/CallID are metadata-only round keys used by approval
+	// association. They never carry tool output.
+	ToolCallID string      `json:"tool_call_id"`
+	CallID     string      `json:"call_id"`
+	Payload    chatPayload `json:"payload"`
 }
 
 type chatPayload struct {
@@ -47,6 +51,8 @@ type chatPayload struct {
 	DisplayTextReady bool            `json:"display_text_ready"`
 	ReplyToMessageID string          `json:"reply_to_message_id"`
 	Kind             string          `json:"kind"`
+	ToolCallID       string          `json:"tool_call_id"`
+	CallID           string          `json:"call_id"`
 	Data             json.RawMessage `json:"data"`
 	Widgets          json.RawMessage `json:"widgets"`
 }
@@ -138,6 +144,17 @@ func eventMessageID(ev chatEvent) string {
 		return ev.Payload.MessageID
 	}
 	return ev.MessageID
+}
+
+// eventMessageIDAt returns the message id at a sequence. Duplicate sequences
+// are resolved in the same dedupe/sort order as findChatUser.
+func eventMessageIDAt(events []chatEvent, seq int64) string {
+	for _, ev := range dedupeAndSortEvents(events) {
+		if ev.Seq == seq && ev.EventName == "message.user" {
+			return eventMessageID(ev)
+		}
+	}
+	return ""
 }
 
 func dedupeAndSortEvents(events []chatEvent) []chatEvent {

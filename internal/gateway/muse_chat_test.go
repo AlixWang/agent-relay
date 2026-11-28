@@ -10,6 +10,12 @@ import (
 
 func (f *fixture) enableMuseChat(t *testing.T, baseURL string) *muse.Service {
 	t.Helper()
+	svc, _ := f.enableMuseChatNoise(t, baseURL)
+	return svc
+}
+
+func (f *fixture) enableMuseChatNoise(t *testing.T, baseURL string) (*muse.Service, *musetest.Server) {
+	t.Helper()
 	noise := musetest.New(t)
 	svc, err := muse.New(f.srv.st, muse.Options{
 		BaseURL:             baseURL,
@@ -32,7 +38,7 @@ func (f *fixture) enableMuseChat(t *testing.T, baseURL string) *muse.Service {
 		t.Fatalf("muse.New: %v", err)
 	}
 	f.srv.SetMuse(svc)
-	return svc
+	return svc, noise
 }
 
 func (f *fixture) authorizeMuse(t *testing.T, admin, peer, label string) map[string]any {
@@ -57,7 +63,9 @@ func TestMuseChatAdminRoutesRequireAdmin(t *testing.T) {
 		{"POST", "/admin/muse/chat/settings"},
 		{"GET", "/admin/muse/chat/mc_x"},
 		{"POST", "/admin/muse/chat/mc_x/cancel"},
+		{"POST", "/admin/muse/chat/mc_x/approvals/ap_x/decide"},
 		{"POST", "/admin/muse/accounts/ma_x/chat-access"},
+		{"POST", "/admin/muse/accounts/ma_x/approval-access"},
 		{"GET", "/admin/muse/chat/thread?peer_id=alice"},
 		{"POST", "/admin/muse/chat/probe/approvals"},
 		{"POST", "/admin/muse/chat/probe/decide"},

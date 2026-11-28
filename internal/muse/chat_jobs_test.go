@@ -15,9 +15,11 @@ import (
 type fakeChatSession struct {
 	mu sync.Mutex
 
-	historyFn func(call, limit int, before int64) (*chatHistoryResponse, error)
-	sendFn    func(text string) (chatSendResult, error)
-	cancelFn  func(sessionID string) (chatCancelResult, error)
+	historyFn   func(call, limit int, before int64) (*chatHistoryResponse, error)
+	sendFn      func(text string) (chatSendResult, error)
+	cancelFn    func(sessionID string) (chatCancelResult, error)
+	serviceFn   func(service int, verb, path string, body []byte) (*appResponse, error)
+	resolvedSID string
 
 	historyCalls int
 	sendCalls    int
@@ -69,8 +71,18 @@ func (f *fakeChatSession) Cancel(_ context.Context, sessionID string) (chatCance
 func (f *fakeChatSession) serviceCall(_ context.Context, service int, verb, path string, body []byte) (*appResponse, error) {
 	f.mu.Lock()
 	f.serviceCalls = append(f.serviceCalls, probeCall{service: service, verb: verb, path: path, body: string(body)})
+	fn := f.serviceFn
 	f.mu.Unlock()
+	if fn != nil {
+		return fn(service, verb, path, body)
+	}
 	return &appResponse{Status: 200, Body: []byte(`{"approvals":[]}`), EndBody: true}, nil
+}
+
+func (f *fakeChatSession) resolvedSessionID() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.resolvedSID
 }
 
 func (f *fakeChatSession) Close() {

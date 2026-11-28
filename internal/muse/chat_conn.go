@@ -212,8 +212,9 @@ func (c *chatConn) call(ctx context.Context, verb, path string, body []byte,
 	return c.callService(ctx, 0, verb, path, body, headers)
 }
 
-// callService is the same unary request on an explicit service. It is reserved
-// for the hidden approval probe: production chat traffic stays on service 0.
+// callService is the same unary request on an explicit service. The approval
+// probe and the R3 approval card poller/decider use it for sentinel service 1;
+// ordinary chat traffic stays on service 0.
 func (c *chatConn) callService(ctx context.Context, service int, verb, path string, body []byte,
 	headers []noiseHeader) (*appResponse, error) {
 

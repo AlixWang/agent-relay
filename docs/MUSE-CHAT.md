@@ -2,7 +2,7 @@
 
 后台以成员已授权的 muse.ai 登录态，通过原生 Noise 网关的 `chat.stream` / `chat.history` 发纯文本并读回复。默认关闭，admin-only，逐成员由管理员一键开通；消息进入成员自己的 Muse 主聊天（或指定且已存在的 side chat），成员可见。**不是**任务下发、不是回执、不是审批通道。
 
-v2 相对 v1 的变化：删除开通同意弹窗与两次发送确认，`chat_enabled` 从“成员同意记录”改为“管理员操作开关”；对话从 modal 抽屉改为独立页面 `#muse-chat`，线程来自内存 job（1 小时）；审批仍只做隐藏探针，**没有**审批卡片 UI。
+v2 相对 v1 的变化：删除开通同意弹窗与两次发送确认，`chat_enabled` 从“成员同意记录”改为“管理员操作开关”；对话从 modal 抽屉改为独立页面 `#muse-chat`，线程来自内存 job（1 小时）；R3 审批卡片已实现，但逐成员 `approval_enabled` 默认关闭；隐藏探针保留用于 P0–P2 证据。
 
 ## 三层开关
 
@@ -76,6 +76,11 @@ preparing → sending → confirming → waiting → replied
 | `muse.chat.access_grant` | `admin` | account, peer, by, reason, source=console |
 | `muse.chat.access_revoke` | `admin` | account, peer, by, reason, source=console |
 | `muse.chat.access_reset` | `system` | account, peer, reason=reauthorized/peer_changed |
+| `muse.chat.approval_access_grant` | `admin` | account, peer, by, reason, source=console |
+| `muse.chat.approval_access_revoke` | `admin` | account, peer, by, reason, source=console |
+| `muse.chat.approval_access_reset` | `system` | account, peer, reason=reauthorized/peer_changed |
+| `muse.chat.approval_deciding` | `admin` | chat, peer, approval_id, decision, scope_match=yes |
+| `muse.chat.approval_decided` | `system` | chat, approval_id, decision, result=2xx/4xx/5xx/transport, upstream_status |
 | `muse.chat.runtime_flag` | `admin` | enabled, by |
 | `muse.chat.disabled` | `admin` | active_jobs, reason=kill_switch |
 | `muse.chat.sending` | `admin` | chat, peer, account, session, baseline, text_len, text_sha256, request_id, access=1 |
@@ -88,9 +93,18 @@ preparing → sending → confirming → waiting → replied
 
 `sending` 审计失败会阻断发送；终态审计失败只记服务端日志（消息可能已发出，不能回滚）。保留期沿用 `audit_retention_days`（默认 30 天）。旧 `muse.chat.opt_in/opt_out` 行保留但不改写。
 
-## 审批探针（隐藏，非卡片 UI）
+## 审批卡片（R3，默认关）
 
-本轮只为设计报告 §4.5 的 P0–P2 提供入口，**没有**审批发现轮询、卡片、关联或决策审计（R27–R33 未做）。探针是 admin-only、默认关闭、明确标注的实验入口：
+- 独立开关 `muse_accounts.approval_enabled`，默认 0；与 `chat_enabled` 无关。admin-only 端点 `POST /admin/muse/accounts/{id}/approval-access {enabled, reason}`；重新授权/peer 变更会重置为 0。
+- 只在 job `waiting` 窗口内轮询 sentinel `GET /approvals`：独立 10s 间隔、单次 9s 超时、单飞、失败退避、job 终态即停；原始 body 不落库/不写日志。
+- 关联（D4）：先按账号（审批经该 job 的自己账号连接取得），再要求 `session_scope_id`/`thread_id` 匹配 resolved sid；scope 带 `message_id`/`tool_call_id` 时必须匹配本轮历史 id，否则卡片只读。只有会话级匹配也只读；绝不按时间猜。
+- 逐条决策端点 `POST /admin/muse/chat/{chat_id}/approvals/{approval_id}/decide`，body 只接受 `decision=deny|allow_once`。服务端重新拉列表校验状态/关联/eligibility；`approval_enabled=0` 403；同一审批单飞，第二个并发请求 409 `already_deciding`。
+- 审计顺序：决策前 `muse.chat.approval_deciding`（写失败阻断发送），决策后 `muse.chat.approval_decided`；只存元数据。`allow_always` 永不渲染、服务层也拒绝。
+- 2xx 只算 `submitted`；确认器在 30s 内复查状态与 history，才进入 `confirmed`/`unconfirmed`。job 终态卡片冻结为“对话已结束等待，审批仍在 Muse 待处理”。
+
+## 审批探针（隐藏）
+
+探针保留用于设计报告 §4.5 的 P0–P2 证据；卡片本身走独立轮询/审计（见上）。探针是 admin-only、默认关闭、明确标注的实验入口：
 
 - 复用某个在途 chat job 的既有 Noise 连接与 lease，不新建连接；service 1 = sentinel。
 - 请求必须带 `"probe": true`，否则 403 `muse_probe_disabled`。
@@ -147,7 +161,7 @@ curl -sS -b "<admin cookie>" -H 'content-type: application/json' \
 | R22 | 聊天页只读徽标 + 回 Muse 链接 |
 | R23 | 状态/错误码表；不自动重发、不伪造成功 |
 | R24 | 无 task/result、kind、@、ack |
-| R25 | 先探针；R27–R33 不做 |
+| R25 | 先探针；R27–R33 已实现，真实 allow_once/deny 仍待 staging（D10） |
 | R26 | `sendServiceFrameService` 显式 service；读循环不变；复用 job 连接 |
 
 ## 已知限制
@@ -159,5 +173,5 @@ curl -sS -b "<admin cookie>" -H 'content-type: application/json' \
 - side chat 必须已存在；v2 不创建/不重命名会话。
 - 回复归属在主聊天有人同时说话时只能标 `ambiguous`，无法做因果证明。
 - 审计 actor 只能是 `"admin"`，无法区分具体管理员；本改版不伪造人级归因。
-- 审批卡片 UI、审批轮询、审批关联、决策审计均未实现；探针尚未在真实 muse.ai 上跑过。
+- 审批卡片 UI、轮询、关联、决策审计已实现；`approval_enabled` 默认 0。真实 allow_once/deny 尚未在 staging/生产演练（D10），轮次级 `tool_call_id` 的实测匹配仍需验证。
 - 旧 v1 审计行（`opt_in/opt_out`）的语义是成员同意，不能与 v2 的 `access_*` 混读；以发布时间区分。

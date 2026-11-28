@@ -68,6 +68,27 @@ type liveChatSession struct {
 	peerID string
 }
 
+// resolvedSessionID exposes the main-chat session id resolved by
+// resolveSession. It is read-only and only used by the approval association
+// logic; it is never copied into a public job snapshot or audit detail.
+func (l *liveChatSession) resolvedSessionID() string {
+	if l == nil {
+		return ""
+	}
+	l.mainMu.Lock()
+	defer l.mainMu.Unlock()
+	return l.mainSessionID
+}
+
+// chatResolvedSessionID returns the transport-level session id when the
+// concrete session exposes one. Test doubles may implement the same method.
+func chatResolvedSessionID(sess chatSession) string {
+	if r, ok := sess.(interface{ resolvedSessionID() string }); ok {
+		return strings.TrimSpace(r.resolvedSessionID())
+	}
+	return ""
+}
+
 func (l *liveChatSession) setJobContext(chatID, peerID string) {
 	if l == nil {
 		return
