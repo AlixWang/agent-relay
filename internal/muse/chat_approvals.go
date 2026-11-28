@@ -48,6 +48,13 @@ const (
 	chatApprovalStateConflict    = "conflict"
 	chatApprovalStateFailed      = "failed"
 	chatApprovalStateExpired     = "expired"
+
+	// chatApprovalReasonSessionSinglePending is the only association reason
+	// that makes a session-level card decidable. It means: the session check
+	// passed, the round/tool ids did not match, exactly one approval is pending
+	// in this session, and that approval was requested inside this round's
+	// window. The UI labels the binding as session-level, not tool-call-level.
+	chatApprovalReasonSessionSinglePending = "session_single_pending"
 )
 
 // ChatApprovalView is the console-facing approval card record. It carries only
@@ -66,12 +73,15 @@ type ChatApprovalView struct {
 	AllowOnce          bool     `json:"allow_once"`
 	Deny               bool     `json:"deny"`
 	Actionable         bool     `json:"actionable"`
-	Association        string   `json:"association"`                  // round | session | unassociated
-	AssociationReason  string   `json:"association_reason,omitempty"` // empty on exact round match; "submission_message_fallback" = round-level binding
-	Decision           string   `json:"decision,omitempty"`
-	StatusChanged      bool     `json:"status_changed,omitempty"`
-	AgentContinued     string   `json:"agent_continued,omitempty"` // yes | no | unknown
-	Frozen             bool     `json:"frozen,omitempty"`
+	Association        string   `json:"association"` // round | session | unassociated
+	// AssociationReason is empty for an exact round match. On a decidable
+	// session-level card it is "session_single_pending"; every other value is a
+	// read-only diagnostic (session_only, message_mismatch, tool_call_mismatch).
+	AssociationReason string `json:"association_reason,omitempty"`
+	Decision          string `json:"decision,omitempty"`
+	StatusChanged     bool   `json:"status_changed,omitempty"`
+	AgentContinued    string `json:"agent_continued,omitempty"` // yes | no | unknown
+	Frozen            bool   `json:"frozen,omitempty"`
 }
 
 // ChatApprovalDecisionResult is the safe response of one decision request.
@@ -87,20 +97,20 @@ type chatApprovalScope struct {
 	threadID             string
 	toolCallID           string
 	messageID            string
-	submissionMessageID  string
 	streamOwnerMessageID string
 	keys                 map[string]bool
 }
 
 type chatApprovalRecord struct {
-	view         ChatApprovalView
-	scope        chatApprovalScope
-	hasOptions   bool
-	offered      map[string]bool
-	grantPresent bool
-	denyPresent  bool
-	grantOK      bool
-	denyOK       bool
+	view          ChatApprovalView
+	scope         chatApprovalScope
+	requestedAtMS int64
+	hasOptions    bool
+	offered       map[string]bool
+	grantPresent  bool
+	denyPresent   bool
+	grantOK       bool
+	denyOK        bool
 }
 
 // approvalScopeKeyNames is the metadata-key list used when an upstream record
@@ -197,6 +207,10 @@ func decodeChatApproval(raw json.RawMessage) (*chatApprovalRecord, error) {
 	// It is operator-facing text we cannot verify, and method + network origin
 	// already identify the action without carrying arbitrary upstream prose.
 	rec.view.RequestExpiresAtMS = approvalInt64(m["request_expires_at_ms"])
+	// requested_at_ms is the upstream request time. It is used only as the
+	// Option C round-window gate, never as a binding by itself, and is not
+	// projected to the console.
+	rec.requestedAtMS = approvalInt64(m["requested_at_ms"])
 	rec.view.Path = approvalNetworkOrigin(m, rec.view.Method)
 	rec.scope = approvalScopeFrom(m)
 	rec.view.ScopeKeys = sortedApprovalKeys(rec.scope.keys)
@@ -249,6 +263,9 @@ func mergeChatApproval(dst, src *chatApprovalRecord) {
 	if dst.view.RequestExpiresAtMS == 0 {
 		dst.view.RequestExpiresAtMS = src.view.RequestExpiresAtMS
 	}
+	if dst.requestedAtMS == 0 {
+		dst.requestedAtMS = src.requestedAtMS
+	}
 	if !dst.hasOptions && src.hasOptions {
 		dst.hasOptions = true
 		for k := range src.offered {
@@ -285,9 +302,6 @@ func mergeApprovalScope(dst *chatApprovalScope, src chatApprovalScope) {
 	}
 	if dst.messageID == "" {
 		dst.messageID = src.messageID
-	}
-	if dst.submissionMessageID == "" {
-		dst.submissionMessageID = src.submissionMessageID
 	}
 	if dst.streamOwnerMessageID == "" {
 		dst.streamOwnerMessageID = src.streamOwnerMessageID
@@ -349,7 +363,6 @@ func approvalScopeFrom(m map[string]any) chatApprovalScope {
 	scope.threadID = lookup("thread_id")
 	scope.toolCallID = lookup("tool_call_id")
 	scope.messageID = lookup("message_id")
-	scope.submissionMessageID = lookup("submission_message_id")
 	scope.streamOwnerMessageID = lookup("stream_owner_message_id")
 	return scope
 }
@@ -522,39 +535,46 @@ func approvalSchemeOK(s string) bool {
 	return true
 }
 
-// associateChatApproval applies D4. A missing resolved session id or a scope
-// mismatch is unassociated; a session-only match is read-only ("session"); a
-// matching round-level message/tool id is decisible ("round"). It never falls
-// back to time-based guessing.
+// chatApprovalBinding is the context used to bind one approval to the current
+// job. It is captured once per list read (and once more under the final
+// dispatch lock) so a reconnect or history poll cannot split the inputs.
+type chatApprovalBinding struct {
+	sid              string
+	messageIDs       map[string]bool
+	toolIDs          map[string]bool
+	ambiguous        bool
+	pendingInSession int   // pending-or-unknown approvals attributable to sid
+	roundStartMS     int64 // job.SentAt in ms; 0 means unknown (fail closed)
+}
+
+// associateChatApproval is the round-level association core. It is kept for
+// tests and callers without list context: session-level decidability (Option
+// C) is applied only by bindApprovalScope, which knows the pending count and
+// the round window.
 func associateChatApproval(rec *chatApprovalRecord, job *ChatJob) (string, string) {
 	if rec == nil || job == nil {
 		return "unassociated", "no_record"
 	}
-	messageIDs, toolIDs, userMessageID, ambiguous := job.approvalRoundSnapshot()
-	return associateApprovalScope(rec, job.resolvedSessionIDValue(), messageIDs, toolIDs, userMessageID, ambiguous)
+	return associateApprovalScope(rec, job.approvalBinding(0))
 }
 
-// associateApprovalScope is the shared association core. DecideApproval passes
-// the session id and round snapshot captured at admission so a reconnect
-// between the list fetch and the decision cannot retarget the approval.
-//
-// userMessageID is the confirmed id of the user message that submitted this
-// round. It is also present in messageIDs; it is passed separately because the
-// submission_message_id fallback must compare against exactly that id, never
-// against an arbitrary message that the round happened to expose.
-func associateApprovalScope(rec *chatApprovalRecord, sid string, messageIDs, toolIDs map[string]bool, userMessageID string, ambiguous bool) (string, string) {
+// associateApprovalScope applies D4 without the session-level fallback. A
+// matching round-level message/tool id is decisible ("round"); a session match
+// whose round ids are absent or unknown is read-only ("session"); a session
+// mismatch is unassociated. It never guesses from timing.
+func associateApprovalScope(rec *chatApprovalRecord, b chatApprovalBinding) (string, string) {
 	if rec == nil {
 		return "unassociated", "no_record"
 	}
-	if sid == "" {
+	if b.sid == "" {
 		return "unassociated", "session_unresolved"
 	}
 	sc := rec.scope
 	if sc.sessionScopeID == "" && sc.threadID == "" {
 		return "unassociated", "scope_missing"
 	}
-	sessionOK := (sc.sessionScopeID != "" && sc.sessionScopeID == sid) ||
-		(sc.threadID != "" && sc.threadID == sid)
+	sessionOK := (sc.sessionScopeID != "" && sc.sessionScopeID == b.sid) ||
+		(sc.threadID != "" && sc.threadID == b.sid)
 	if !sessionOK {
 		return "unassociated", "scope_mismatch"
 	}
@@ -563,38 +583,104 @@ func associateApprovalScope(rec *chatApprovalRecord, sid string, messageIDs, too
 	if !hasMsg && !hasTool {
 		return "session", "session_only"
 	}
-	if ambiguous {
+	if b.ambiguous {
 		return "unassociated", "round_ambiguous"
 	}
-	messageOK := !hasMsg || messageIDs[sc.messageID]
-	// Option B fallback. Upstream's message_id names the assistant message
-	// carrying the tool call; while the approval is pending that message is not
-	// published to relay-visible history, so it cannot be in the snapshot. The
-	// scope also carries submission_message_id, the user message that submitted
-	// this round. Match it only against the round's confirmed userMessageID:
-	// this stays a turn-level binding and never guesses.
-	viaSubmission := false
-	if hasMsg && !messageOK {
-		if sc.submissionMessageID != "" && sc.submissionMessageID == userMessageID {
-			messageOK = true
-			viaSubmission = true
-		}
+	// The exact-round path stays strict: both ids that are present must match.
+	// There is no submission_message_id fallback and no tool relaxation.
+	if hasMsg && !b.messageIDs[sc.messageID] {
+		return "session", "message_mismatch"
 	}
-	if !messageOK {
-		return "unassociated", "message_mismatch"
-	}
-	// Tool relaxation, only for the fallback binding: the blocked tool call is
-	// not published to history either, so requiring tool_call_id to match
-	// would fail next. An exact message match still requires the tool match.
-	// The result stays "round" (the card is decisible), but the binding is
-	// round-level rather than tool-call-level; the reason makes that visible.
-	if hasTool && !viaSubmission && !toolIDs[sc.toolCallID] {
-		return "unassociated", "tool_call_mismatch"
-	}
-	if viaSubmission {
-		return "round", "submission_message_fallback"
+	if hasTool && !b.toolIDs[sc.toolCallID] {
+		return "session", "tool_call_mismatch"
 	}
 	return "round", ""
+}
+
+// bindApprovalScope applies Option C on top of the round-level association:
+// when the session matches but the round/tool ids do not, the card may still be
+// decided at SESSION level. All gates are required and fail closed:
+//   - the round must not be ambiguous (C never bypasses that gate);
+//   - exactly one pending-or-unknown approval may be attributable to the
+//     session (see approvalPendingInSession);
+//   - requested_at_ms must be present and at or after this round's start.
+//
+// The exact-round result is returned untouched, so its association/actionable
+// behavior does not depend on how many other approvals are pending.
+func bindApprovalScope(rec *chatApprovalRecord, b chatApprovalBinding) (string, string) {
+	assoc, reason := associateApprovalScope(rec, b)
+	if assoc != "session" {
+		return assoc, reason
+	}
+	// session_only reaches here before the core's ambiguity check; enforce the
+	// ambiguity gate explicitly so C cannot bypass it on any session path.
+	if b.ambiguous {
+		return assoc, reason
+	}
+	if b.pendingInSession != 1 {
+		return assoc, reason
+	}
+	if !approvalRequestedInRound(rec, b.roundStartMS) {
+		return assoc, reason
+	}
+	return "session", chatApprovalReasonSessionSinglePending
+}
+
+// approvalRequestedInRound is the round-window gate for Option C. Both bounds
+// must be known, otherwise the card stays read-only: an older upstream without
+// requested_at_ms, or a job whose SentAt was never recorded, is not guessed at.
+// Only the lower bound is enforced. A pending approval cannot have been
+// requested in the future; an upper bound would add clock-skew false negatives
+// without adding safety.
+func approvalRequestedInRound(rec *chatApprovalRecord, roundStartMS int64) bool {
+	if rec == nil {
+		return false
+	}
+	return rec.requestedAtMS > 0 && roundStartMS > 0 && rec.requestedAtMS >= roundStartMS
+}
+
+// approvalBindingActionable reports whether an (association, reason) pair is
+// decidable from the console. A plain "session" association is always
+// read-only; only the gated session_single_pending reason is actionable.
+func approvalBindingActionable(assoc, reason string) bool {
+	return assoc == "round" ||
+		(assoc == "session" && reason == chatApprovalReasonSessionSinglePending)
+}
+
+// approvalPendingInSession counts the approvals that may belong to sid. It is
+// deliberately conservative: a record whose status is absent is counted
+// because it may still be pending, and a record with neither session id is
+// counted because it cannot be excluded. A record that names another session
+// is not counted; it cannot be this card's approval.
+//
+// Residual TOCTOU: the count comes from the list fetched immediately before
+// the view build or decision. A second approval appearing after that fetch is
+// not observed, because a second wire read under job.mu would put a network
+// round-trip inside the dispatch lock. The round-window gate still limits the
+// residual mis-binding to approvals requested during this round.
+func approvalPendingInSession(records []chatApprovalRecord, sid string) int {
+	if sid == "" {
+		return 0
+	}
+	n := 0
+	for i := range records {
+		rec := &records[i]
+		switch rec.view.Status {
+		case "", chatApprovalStatePending:
+		default:
+			continue
+		}
+		sc := rec.scope
+		if sc.sessionScopeID == "" && sc.threadID == "" {
+			n++
+			continue
+		}
+		if (sc.sessionScopeID != "" && sc.sessionScopeID == sid) ||
+			(sc.threadID != "" && sc.threadID == sid) {
+			n++
+		}
+	}
+	return n
 }
 
 // approvalExpiredAt applies the upstream-supplied absolute expiry. A missing
@@ -606,12 +692,21 @@ func approvalExpiredAt(v *ChatApprovalView, now time.Time) bool {
 
 func buildApprovalViews(records []chatApprovalRecord, job *ChatJob, now time.Time) []ChatApprovalView {
 	out := make([]ChatApprovalView, 0, len(records))
+	if job == nil {
+		return out
+	}
+	// Capture one binding context for the whole list. Session-level Option C
+	// is applied only to records whose round association failed; exact-round
+	// records keep their result regardless of the pending count. Count with the
+	// same sid snapshot so a reconnect cannot split the count from the binding.
+	binding := job.approvalBinding(0)
+	binding.pendingInSession = approvalPendingInSession(records, binding.sid)
 	for i := range records {
 		rec := &records[i]
 		if rec.view.Status != "" && rec.view.Status != chatApprovalStatePending {
 			continue
 		}
-		assoc, reason := associateChatApproval(rec, job)
+		assoc, reason := bindApprovalScope(rec, binding)
 		v := rec.view
 		v.Association = assoc
 		v.AssociationReason = reason
@@ -624,7 +719,7 @@ func buildApprovalViews(records []chatApprovalRecord, job *ChatJob, now time.Tim
 			v.State = chatApprovalStateExpired
 			v.Actionable = false
 		} else {
-			v.Actionable = pending && assoc == "round" && (v.AllowOnce || v.Deny)
+			v.Actionable = pending && approvalBindingActionable(assoc, reason) && (v.AllowOnce || v.Deny)
 		}
 		if v.ScopeKeys == nil {
 			v.ScopeKeys = []string{}
@@ -968,20 +1063,27 @@ type chatApprovalTarget struct {
 	sid   string
 }
 
-func (t *chatApprovalTarget) association(rec *chatApprovalRecord) (string, string) {
+// binding applies the round-level association plus the gated session-level
+// fallback. pendingInSession is counted from the approval list fetched at
+// admission; it is reused under the final dispatch lock (see the TOCTOU note
+// on approvalPendingInSession).
+func (t *chatApprovalTarget) binding(rec *chatApprovalRecord, pendingInSession int) (string, string) {
 	if t == nil || t.job == nil {
 		return "unassociated", "no_record"
 	}
-	messageIDs, toolIDs, userMessageID, ambiguous := t.job.approvalRoundSnapshot()
-	return associateApprovalScope(rec, t.sid, messageIDs, toolIDs, userMessageID, ambiguous)
+	b := t.job.approvalBinding(pendingInSession)
+	// Use the sid pinned at admission, not a possibly reconnected job's sid.
+	b.sid = t.sid
+	return bindApprovalScope(rec, b)
 }
 
-func (t *chatApprovalTarget) associationLocked(rec *chatApprovalRecord) (string, string) {
+func (t *chatApprovalTarget) bindingLocked(rec *chatApprovalRecord, pendingInSession int) (string, string) {
 	if t == nil || t.job == nil {
 		return "unassociated", "no_record"
 	}
-	messageIDs, toolIDs, userMessageID, ambiguous := t.job.approvalRoundSnapshotLocked()
-	return associateApprovalScope(rec, t.sid, messageIDs, toolIDs, userMessageID, ambiguous)
+	b := t.job.approvalBindingLocked(pendingInSession)
+	b.sid = t.sid
+	return bindApprovalScope(rec, b)
 }
 
 // current reports whether the job still points at the pinned session and is
@@ -1154,9 +1256,12 @@ func (s *Service) DecideApproval(ctx context.Context, chatID, approvalID, decisi
 		return nil, admissionErr(409, "approval_not_pending", 0)
 	}
 	// A cheap pre-gate association check avoids holding the dispatch lock for
-	// obviously unassociated records. The authoritative check runs again from
-	// the current job state under the final lock below.
-	if assoc, _ := target.association(rec); assoc != "round" {
+	// obviously unassociated records. The count comes from the list fetched
+	// just above; the authoritative check runs again from the current job state
+	// under the final lock below.
+	sessionPending := approvalPendingInSession(records, target.sid)
+	assoc, reason := target.binding(rec, sessionPending)
+	if !approvalBindingActionable(assoc, reason) {
 		return nil, admissionErr(403, "approval_unassociated", 0)
 	}
 	if derr := approvalDecisionAllowed(rec, decision); derr != nil {
@@ -1203,9 +1308,11 @@ func (s *Service) DecideApproval(ctx context.Context, chatID, approvalID, decisi
 		return nil, ErrChatNotActive
 	}
 	// Recompute round ownership from the live job now that another history
-	// poll may have marked the round ambiguous during the fetch.
-	assoc, _ := target.associationLocked(rec)
-	if assoc != "round" {
+	// poll may have marked the round ambiguous during the fetch. The pending
+	// count is reused from the list fetched at admission (residual TOCTOU:
+	// documented on approvalPendingInSession).
+	assoc, reason = target.bindingLocked(rec, sessionPending)
+	if !approvalBindingActionable(assoc, reason) {
 		job.mu.Unlock()
 		return nil, admissionErr(403, "approval_unassociated", 0)
 	}
@@ -1217,13 +1324,21 @@ func (s *Service) DecideApproval(ctx context.Context, chatID, approvalID, decisi
 	// block, and an approval that expires during it must still not be sent.
 	if approvalExpiredAt(&rec.view, s.now()) {
 		job.mu.Unlock()
-		s.publishApprovalExpiredLocked(job, rec, assoc)
+		s.publishApprovalExpiredLocked(job, rec, assoc, reason)
 		return nil, admissionErr(409, "approval_expired", 0)
 	}
 
 	now := s.now().Unix()
-	decidingDetail := fmt.Sprintf("chat=%s peer=%s approval=%s decision=%s scope_match=yes",
-		chatAuditValue(chatID), chatAuditValue(job.PeerID), chatAuditValue(approvalID), chatAuditValue(decision))
+	// Record which binding admitted the decision. "round" means the exact
+	// message/tool ids matched; "session" means the gated Option C path
+	// (session_single_pending) was used. Never claim tool-call scope for the
+	// session path.
+	binding := "round"
+	if assoc == "session" {
+		binding = "session"
+	}
+	decidingDetail := fmt.Sprintf("chat=%s peer=%s approval=%s decision=%s binding=%s",
+		chatAuditValue(chatID), chatAuditValue(job.PeerID), chatAuditValue(approvalID), chatAuditValue(decision), binding)
 	if err := s.st.AppendAudit("admin", "muse.chat.approval_deciding",
 		truncate(decidingDetail, chatAuditDetail), now); err != nil {
 		job.mu.Unlock()
@@ -1234,7 +1349,7 @@ func (s *Service) DecideApproval(ctx context.Context, chatID, approvalID, decisi
 	// The audit itself may have taken long enough for expiry to pass.
 	if approvalExpiredAt(&rec.view, s.now()) {
 		job.mu.Unlock()
-		s.publishApprovalExpiredLocked(job, rec, assoc)
+		s.publishApprovalExpiredLocked(job, rec, assoc, reason)
 		return nil, admissionErr(409, "approval_expired", 0)
 	}
 	// The continuation baseline is the sequence observed at dispatch, read
@@ -1251,8 +1366,8 @@ func (s *Service) DecideApproval(ctx context.Context, chatID, approvalID, decisi
 		upstreamStatus = res.Status
 		result = approvalResultClass(res.Status)
 	}
-	decidedDetail := fmt.Sprintf("chat=%s approval=%s decision=%s result=%s upstream_status=%d",
-		chatAuditValue(chatID), chatAuditValue(approvalID), chatAuditValue(decision), result, upstreamStatus)
+	decidedDetail := fmt.Sprintf("chat=%s approval=%s decision=%s binding=%s result=%s upstream_status=%d",
+		chatAuditValue(chatID), chatAuditValue(approvalID), chatAuditValue(decision), binding, result, upstreamStatus)
 	if err := s.st.AppendAudit("system", "muse.chat.approval_decided",
 		truncate(decidedDetail, chatAuditDetail), s.now().Unix()); err != nil {
 		// The upstream decision already happened; never roll it back or hide it.
@@ -1276,6 +1391,7 @@ func (s *Service) DecideApproval(ctx context.Context, chatID, approvalID, decisi
 		// poller had not yet stored its first snapshot.
 		view := rec.view
 		view.Association = assoc
+		view.AssociationReason = reason
 		view.Actionable = false
 		job.upsertApprovalView(view)
 		job.updateApprovalState(approvalID, chatApprovalStateSubmitted, decision, false, "")
@@ -1737,12 +1853,6 @@ func (j *ChatJob) resolvedSessionIDLocked() string {
 	return j.SessionID
 }
 
-func (j *ChatJob) resolvedSessionIDValue() string {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	return j.resolvedSessionIDLocked()
-}
-
 func (j *ChatJob) setUserMessageID(id string) {
 	j.mu.Lock()
 	j.userMessageID = strings.TrimSpace(id)
@@ -1796,13 +1906,13 @@ func addApprovalID(set map[string]bool, id string) {
 	set[id] = true
 }
 
-func (j *ChatJob) approvalRoundSnapshot() (map[string]bool, map[string]bool, string, bool) {
+func (j *ChatJob) approvalRoundSnapshot() (map[string]bool, map[string]bool, bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	return j.approvalRoundSnapshotLocked()
 }
 
-func (j *ChatJob) approvalRoundSnapshotLocked() (map[string]bool, map[string]bool, string, bool) {
+func (j *ChatJob) approvalRoundSnapshotLocked() (map[string]bool, map[string]bool, bool) {
 	msg := make(map[string]bool, len(j.roundMessageIDs)+1)
 	for k := range j.roundMessageIDs {
 		msg[k] = true
@@ -1814,7 +1924,37 @@ func (j *ChatJob) approvalRoundSnapshotLocked() (map[string]bool, map[string]boo
 	for k := range j.roundToolCallIDs {
 		tool[k] = true
 	}
-	return msg, tool, j.userMessageID, j.roundAmbiguous
+	return msg, tool, j.roundAmbiguous
+}
+
+// roundStartMSLocked returns this round's start in Unix milliseconds, or 0
+// when SentAt was never recorded. 0 is fail-closed: Option C does not apply.
+func (j *ChatJob) roundStartMSLocked() int64 {
+	if j.SentAt <= 0 {
+		return 0
+	}
+	return j.SentAt * 1000
+}
+
+// approvalBinding captures the session/round context used to bind approvals.
+// Callers that need a stable view across a list pass the pending count counted
+// from that same list.
+func (j *ChatJob) approvalBinding(pendingInSession int) chatApprovalBinding {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.approvalBindingLocked(pendingInSession)
+}
+
+func (j *ChatJob) approvalBindingLocked(pendingInSession int) chatApprovalBinding {
+	msg, tool, ambiguous := j.approvalRoundSnapshotLocked()
+	return chatApprovalBinding{
+		sid:              j.resolvedSessionIDLocked(),
+		messageIDs:       msg,
+		toolIDs:          tool,
+		ambiguous:        ambiguous,
+		pendingInSession: pendingInSession,
+		roundStartMS:     j.roundStartMSLocked(),
+	}
 }
 
 // setApprovalsIfWaiting publishes a list snapshot only while the job is still
@@ -1935,7 +2075,7 @@ func (j *ChatJob) approvalViewsLocked() []ChatApprovalView {
 // still waiting. The caller holds approvalGate for reading (the decision path)
 // and must not hold job.mu; the job state is re-checked atomically with the
 // write.
-func (s *Service) publishApprovalExpiredLocked(job *ChatJob, rec *chatApprovalRecord, association string) {
+func (s *Service) publishApprovalExpiredLocked(job *ChatJob, rec *chatApprovalRecord, association, reason string) {
 	if s == nil || job == nil || rec == nil {
 		return
 	}
@@ -1946,6 +2086,7 @@ func (s *Service) publishApprovalExpiredLocked(job *ChatJob, rec *chatApprovalRe
 	v := rec.view
 	v.State = chatApprovalStateExpired
 	v.Association = association
+	v.AssociationReason = reason
 	v.Actionable = false
 	job.publishApprovalViewIfWaiting(v)
 }
