@@ -60,10 +60,23 @@ const alwaysHTML = museApprovalCardHTML({ ...base, approval_id: 'ap_always', dec
 assert(!alwaysHTML.includes('allow_always'), 'allow_always is filtered before rendering');
 assert(alwaysHTML.includes('data-approval-act="deny"'), 'other eligible options still render');
 
-// Session-only / unassociated cards are read-only.
+// Session-only / unassociated cards are read-only when the Option C gates fail.
 const session = museApprovalCardHTML({ ...base, approval_id: 'ap_session', association: 'session', actionable: false }, job);
 assert(!session.includes('data-approval-act'), 'session-only card has no buttons');
 assert(session.includes('仅同会话 · 只读'), 'session-only badge');
+assert(session.includes('仅同会话关联（非工具级）'), 'read-only session card explains the session-level binding');
+
+// A gated session-level card (Option C) IS actionable, but must say loudly
+// that it is bound at session level, not at tool-call level.
+const sessionActionable = museApprovalCardHTML({ ...base, approval_id: 'ap_session_ok', association: 'session', actionable: true }, job);
+assert(sessionActionable.includes('data-approval-act="deny"'), 'session-level actionable card has deny');
+assert(sessionActionable.includes('data-approval-act="allow_once"'), 'session-level actionable card has allow_once');
+assert(sessionActionable.indexOf('data-approval-act="deny"') < sessionActionable.indexOf('data-approval-act="allow_once"'),
+  'session-level card keeps deny first');
+assert(sessionActionable.includes('会话级绑定 · 非工具级'), 'session-level actionable badge names the binding');
+assert(!sessionActionable.includes('仅同会话 · 只读'), 'actionable session card is not labelled read-only');
+assert(sessionActionable.includes('按<b>会话级</b>关联提供决策（非工具级）'), 'session-level card shows a visible non-tool-call notice');
+assert(!sessionActionable.includes('allow_always'), 'session-level card never offers allow_always');
 const unassociated = museApprovalCardHTML({ ...base, approval_id: 'ap_unassoc', association: 'unassociated', actionable: false }, job);
 assert(!unassociated.includes('data-approval-act'), 'unassociated card has no buttons');
 assert(unassociated.includes('未关联 · 只读'), 'unassociated badge');

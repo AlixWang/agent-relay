@@ -917,7 +917,13 @@ export function museApprovalCardExpired(a, nowMs = Date.now()) {
 function approvalAssociation(a) {
   switch (a && a.association) {
     case 'round': return { cls: 'ok', label: '已关联本轮次' };
-    case 'session': return { cls: 'warn', label: '仅同会话 · 只读' };
+    case 'session':
+      // Option C: a session-level binding can be actionable, but it is never
+      // tool-call-level. Say so explicitly so the operator does not read the
+      // card as an exact round match.
+      return a.actionable
+        ? { cls: 'warn', label: '会话级绑定 · 非工具级' }
+        : { cls: 'warn', label: '仅同会话 · 只读' };
     default: return { cls: 'muted', label: '未关联 · 只读' };
   }
 }
@@ -956,6 +962,11 @@ export function museApprovalCardHTML(a, job) {
   const frozen = !!(a && a.frozen) || !CHAT_ACTIVE.has(job && job.status);
   const assoc = approvalAssociation(a);
   const stateLine = approvalStateText(a);
+  // Session-level Option C is decidable, but the operator must know it is not
+  // an exact tool-call/round match. Keep this visible, not only in the badge.
+  const sessionBindingNote = a.association === 'session' && a.actionable
+    ? '<p class="mchat-approval-state warn">该审批未能按工具调用级匹配本轮；同会话内仅此一条待批，按<b>会话级</b>关联提供决策（非工具级）。决策前请确认动作确属本轮对话。</p>'
+    : '';
   const expires = Number((a && a.request_expires_at_ms) || 0);
   const expiry = expires
     ? `<span class="mchat-approval-expiry" data-approval-expires="${expires}"></span>`
@@ -981,6 +992,7 @@ export function museApprovalCardHTML(a, job) {
   if (!buttons.length) {
     if (state !== 'pending') readOnly = '该审批当前不可重复决策。';
     else if (frozen) readOnly = '对话已结束等待，卡片只读。';
+    else if (a.association === 'session') readOnly = '仅同会话关联（非工具级），当前不可在这里决策；请去 Muse 处理。';
     else if (a.association !== 'round') readOnly = '未关联本轮次，不能在这里决策；请去 Muse 处理。';
     else readOnly = '当前 eligibility 不允许在这里决策；请去 Muse 处理。';
   }
@@ -998,6 +1010,7 @@ export function museApprovalCardHTML(a, job) {
     ${path}
     <p class="mchat-approval-notice">你正在代替成员 <b>${esc(museState.chatPeer || '')}</b> 对其 Muse 账号中的审批做决定；该决定会立即生效，并写入审计（actor=admin，无法区分具体操作员）。</p>
     ${stateLine ? `<p class="mchat-approval-state ${stateLine.tone}">${esc(stateLine.text)}</p>` : ''}
+    ${sessionBindingNote}
     ${frozenLine}
     ${buttons.length ? `<div class="mchat-approval-actions">${buttons.join('')}</div>` : `<p class="muted xs">${esc(readOnly)}</p>`}
     ${err ? `<p class="alert alert-bad xs mchat-approval-error">${esc(err)}</p>` : ''}
