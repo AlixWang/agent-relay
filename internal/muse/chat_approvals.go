@@ -66,8 +66,8 @@ type ChatApprovalView struct {
 	AllowOnce          bool     `json:"allow_once"`
 	Deny               bool     `json:"deny"`
 	Actionable         bool     `json:"actionable"`
-	Association        string   `json:"association"` // round | session | unassociated
-	AssociationReason  string   `json:"association_reason,omitempty"`
+	Association        string   `json:"association"`                  // round | session | unassociated
+	AssociationReason  string   `json:"association_reason,omitempty"` // empty on exact round match; "submission_message_fallback" = round-level binding
 	Decision           string   `json:"decision,omitempty"`
 	StatusChanged      bool     `json:"status_changed,omitempty"`
 	AgentContinued     string   `json:"agent_continued,omitempty"` // yes | no | unknown
@@ -530,14 +530,19 @@ func associateChatApproval(rec *chatApprovalRecord, job *ChatJob) (string, strin
 	if rec == nil || job == nil {
 		return "unassociated", "no_record"
 	}
-	messageIDs, toolIDs, ambiguous := job.approvalRoundSnapshot()
-	return associateApprovalScope(rec, job.resolvedSessionIDValue(), messageIDs, toolIDs, ambiguous)
+	messageIDs, toolIDs, userMessageID, ambiguous := job.approvalRoundSnapshot()
+	return associateApprovalScope(rec, job.resolvedSessionIDValue(), messageIDs, toolIDs, userMessageID, ambiguous)
 }
 
 // associateApprovalScope is the shared association core. DecideApproval passes
 // the session id and round snapshot captured at admission so a reconnect
 // between the list fetch and the decision cannot retarget the approval.
-func associateApprovalScope(rec *chatApprovalRecord, sid string, messageIDs, toolIDs map[string]bool, ambiguous bool) (string, string) {
+//
+// userMessageID is the confirmed id of the user message that submitted this
+// round. It is also present in messageIDs; it is passed separately because the
+// submission_message_id fallback must compare against exactly that id, never
+// against an arbitrary message that the round happened to expose.
+func associateApprovalScope(rec *chatApprovalRecord, sid string, messageIDs, toolIDs map[string]bool, userMessageID string, ambiguous bool) (string, string) {
 	if rec == nil {
 		return "unassociated", "no_record"
 	}
@@ -561,11 +566,33 @@ func associateApprovalScope(rec *chatApprovalRecord, sid string, messageIDs, too
 	if ambiguous {
 		return "unassociated", "round_ambiguous"
 	}
-	if hasMsg && !messageIDs[sc.messageID] {
+	messageOK := !hasMsg || messageIDs[sc.messageID]
+	// Option B fallback. Upstream's message_id names the assistant message
+	// carrying the tool call; while the approval is pending that message is not
+	// published to relay-visible history, so it cannot be in the snapshot. The
+	// scope also carries submission_message_id, the user message that submitted
+	// this round. Match it only against the round's confirmed userMessageID:
+	// this stays a turn-level binding and never guesses.
+	viaSubmission := false
+	if hasMsg && !messageOK {
+		if sc.submissionMessageID != "" && sc.submissionMessageID == userMessageID {
+			messageOK = true
+			viaSubmission = true
+		}
+	}
+	if !messageOK {
 		return "unassociated", "message_mismatch"
 	}
-	if hasTool && !toolIDs[sc.toolCallID] {
+	// Tool relaxation, only for the fallback binding: the blocked tool call is
+	// not published to history either, so requiring tool_call_id to match
+	// would fail next. An exact message match still requires the tool match.
+	// The result stays "round" (the card is decisible), but the binding is
+	// round-level rather than tool-call-level; the reason makes that visible.
+	if hasTool && !viaSubmission && !toolIDs[sc.toolCallID] {
 		return "unassociated", "tool_call_mismatch"
+	}
+	if viaSubmission {
+		return "round", "submission_message_fallback"
 	}
 	return "round", ""
 }
@@ -945,16 +972,16 @@ func (t *chatApprovalTarget) association(rec *chatApprovalRecord) (string, strin
 	if t == nil || t.job == nil {
 		return "unassociated", "no_record"
 	}
-	messageIDs, toolIDs, ambiguous := t.job.approvalRoundSnapshot()
-	return associateApprovalScope(rec, t.sid, messageIDs, toolIDs, ambiguous)
+	messageIDs, toolIDs, userMessageID, ambiguous := t.job.approvalRoundSnapshot()
+	return associateApprovalScope(rec, t.sid, messageIDs, toolIDs, userMessageID, ambiguous)
 }
 
 func (t *chatApprovalTarget) associationLocked(rec *chatApprovalRecord) (string, string) {
 	if t == nil || t.job == nil {
 		return "unassociated", "no_record"
 	}
-	messageIDs, toolIDs, ambiguous := t.job.approvalRoundSnapshotLocked()
-	return associateApprovalScope(rec, t.sid, messageIDs, toolIDs, ambiguous)
+	messageIDs, toolIDs, userMessageID, ambiguous := t.job.approvalRoundSnapshotLocked()
+	return associateApprovalScope(rec, t.sid, messageIDs, toolIDs, userMessageID, ambiguous)
 }
 
 // current reports whether the job still points at the pinned session and is
@@ -1769,13 +1796,13 @@ func addApprovalID(set map[string]bool, id string) {
 	set[id] = true
 }
 
-func (j *ChatJob) approvalRoundSnapshot() (map[string]bool, map[string]bool, bool) {
+func (j *ChatJob) approvalRoundSnapshot() (map[string]bool, map[string]bool, string, bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	return j.approvalRoundSnapshotLocked()
 }
 
-func (j *ChatJob) approvalRoundSnapshotLocked() (map[string]bool, map[string]bool, bool) {
+func (j *ChatJob) approvalRoundSnapshotLocked() (map[string]bool, map[string]bool, string, bool) {
 	msg := make(map[string]bool, len(j.roundMessageIDs)+1)
 	for k := range j.roundMessageIDs {
 		msg[k] = true
@@ -1787,7 +1814,7 @@ func (j *ChatJob) approvalRoundSnapshotLocked() (map[string]bool, map[string]boo
 	for k := range j.roundToolCallIDs {
 		tool[k] = true
 	}
-	return msg, tool, j.roundAmbiguous
+	return msg, tool, j.userMessageID, j.roundAmbiguous
 }
 
 // setApprovalsIfWaiting publishes a list snapshot only while the job is still

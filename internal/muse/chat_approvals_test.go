@@ -38,8 +38,13 @@ func approvalRecord(id string) map[string]any {
 		"scope": map[string]any{
 			"session_scope_id": "sid_main",
 			"thread_id":        "sid_main",
-			"message_id":       "user-11",
-			"tool_call_id":     "tool-1",
+			// Real pending shape: message_id is the assistant message that
+			// carries the blocked tool call. While the approval is pending the
+			// runtime does not publish that message (or the blocked tool call)
+			// to relay-visible history, so neither id is in the round snapshot.
+			"message_id":            "assistant-11",
+			"tool_call_id":          "tool-11",
+			"submission_message_id": "user-11",
 		},
 		"scheme": "https", "host": "httpbin.org", "port": float64(443),
 		"path": "/post?secret=path", "payload": map[string]any{"body": "never-show"},
@@ -190,11 +195,23 @@ func TestChatApprovalAssociationRules(t *testing.T) {
 		want  string
 		why   string
 	}{
-		{"round", map[string]any{"session_scope_id": "sid_main", "message_id": "user-11", "tool_call_id": "tool-1"}, "round", ""},
+		// Exact tool-call-level match: both ids are in the snapshot.
+		{"exact round", map[string]any{"session_scope_id": "sid_main", "message_id": "user-11", "tool_call_id": "tool-1"}, "round", ""},
+		// Real pending shape: message_id is the assistant message carrying the
+		// blocked tool call and tool_call_id is that call; neither is in
+		// relay-visible history while pending. submission_message_id is the
+		// confirmed user message, so the fallback binds at round level.
+		{"submission fallback", map[string]any{"session_scope_id": "sid_main", "message_id": "assistant-11", "tool_call_id": "tool-11", "submission_message_id": "user-11"}, "round", "submission_message_fallback"},
+		{"fallback still needs session", map[string]any{"session_scope_id": "sid_other", "thread_id": "sid_other", "message_id": "assistant-11", "tool_call_id": "tool-11", "submission_message_id": "user-11"}, "unassociated", "scope_mismatch"},
+		{"fallback only matches user message", map[string]any{"session_scope_id": "sid_main", "message_id": "assistant-11", "tool_call_id": "tool-11", "submission_message_id": "user-99"}, "unassociated", "message_mismatch"},
+		// Tool relaxation is scoped to the fallback: an exact message match
+		// with an unknown tool call must remain read-only.
+		{"no tool relaxation on exact message", map[string]any{"session_scope_id": "sid_main", "message_id": "user-11", "tool_call_id": "tool-99"}, "unassociated", "tool_call_mismatch"},
+		{"tool only", map[string]any{"session_scope_id": "sid_main", "tool_call_id": "tool-1"}, "round", ""},
+		{"tool mismatch", map[string]any{"session_scope_id": "sid_main", "tool_call_id": "tool-99"}, "unassociated", "tool_call_mismatch"},
+		{"message mismatch", map[string]any{"session_scope_id": "sid_main", "message_id": "user-99"}, "unassociated", "message_mismatch"},
 		{"session only", map[string]any{"session_scope_id": "sid_main"}, "session", "session_only"},
 		{"scope mismatch", map[string]any{"session_scope_id": "sid_other", "thread_id": "sid_other"}, "unassociated", "scope_mismatch"},
-		{"message mismatch", map[string]any{"session_scope_id": "sid_main", "message_id": "user-99"}, "unassociated", "message_mismatch"},
-		{"tool mismatch", map[string]any{"session_scope_id": "sid_main", "tool_call_id": "tool-99"}, "unassociated", "tool_call_mismatch"},
 		{"scope missing", map[string]any{}, "unassociated", "scope_missing"},
 	}
 	for _, tc := range cases {
@@ -225,6 +242,108 @@ func TestChatApprovalAssociationRules(t *testing.T) {
 	if assoc, why := associateChatApproval(&records[0], ambiguous); assoc != "unassociated" || why != "round_ambiguous" {
 		t.Fatalf("ambiguous round: %q/%q", assoc, why)
 	}
+}
+
+// TestChatApprovalAssociationSubmissionFallback pins the production regression:
+// upstream's message_id is the assistant message that carries the tool call,
+// and that message (and the blocked tool_call_id) is not published to
+// relay-visible history while the approval is pending. Only
+// submission_message_id, the user message that submitted the round, is in the
+// snapshot. Association must become an actionable "round" through the fallback,
+// with the round-level binding visible in association_reason.
+func TestChatApprovalAssociationSubmissionFallback(t *testing.T) {
+	job := &ChatJob{
+		ID: "mc_assoc_fallback", resolvedSID: "sid_main",
+		UserSeq: 11, Baseline: 10, Status: ChatStatusWaiting,
+	}
+	// Simulate the history the relay can actually read while pending: the
+	// user message at UserSeq plus an unrelated earlier tool call. The
+	// assistant message carrying the pending tool call is not there, and
+	// neither is the blocked tool_call_id.
+	job.noteRoundEvents([]chatEvent{
+		chatUserEvent(11, "curl -X POST https://httpbin.org/post"),
+		{EventName: "tool.progress", Seq: 12, Payload: chatPayload{ToolCallID: "tool-earlier", Status: "completed"}},
+	})
+	messageIDs, toolIDs, userMessageID, ambiguous := job.approvalRoundSnapshot()
+	if userMessageID != "user-11" || !messageIDs["user-11"] {
+		t.Fatalf("confirmed user message missing from snapshot: userMessageID=%q ids=%v", userMessageID, messageIDs)
+	}
+	if messageIDs["assistant-11"] || toolIDs["tool-11"] {
+		t.Fatalf("fixture leaked pending ids into the snapshot: messages=%v tools=%v", messageIDs, toolIDs)
+	}
+	if ambiguous {
+		t.Fatal("fixture unexpectedly ambiguous")
+	}
+
+	rec := approvalRecord("ap_fallback")
+	rec["scope"] = map[string]any{
+		"session_scope_id":      "sid_main",
+		"thread_id":             "sid_main",
+		"message_id":            "assistant-11", // assistant tool-call message; absent from history
+		"tool_call_id":          "tool-11",      // blocked call; absent from history
+		"submission_message_id": "user-11",      // user message that submitted the round
+	}
+	records, err := parseChatApprovals(approvalsBody(rec))
+	if err != nil || len(records) != 1 {
+		t.Fatalf("parse: %+v %v", records, err)
+	}
+	assoc, why := associateChatApproval(&records[0], job)
+	if assoc != "round" || why != "submission_message_fallback" {
+		t.Fatalf("association = %q/%q, want round/submission_message_fallback", assoc, why)
+	}
+	views := buildApprovalViews(records, job, testApprovalNow())
+	if len(views) != 1 {
+		t.Fatalf("views: %+v", views)
+	}
+	v := views[0]
+	if !v.Actionable || v.Association != "round" || v.AssociationReason != "submission_message_fallback" {
+		t.Fatalf("fallback association must be an actionable round-level card: %+v", v)
+	}
+	if got := strings.Join(v.DecisionOptions, ","); got != "deny,allow_once" {
+		t.Fatalf("allow_always must never be offered and deny must lead: %q", got)
+	}
+
+	// The fallback must not weaken the hard gates.
+	guards := []struct {
+		name   string
+		mutate func(map[string]any)
+		want   string
+		why    string
+	}{
+		{"session gate", func(scope map[string]any) {
+			scope["session_scope_id"] = "sid_other"
+			scope["thread_id"] = "sid_other"
+		}, "unassociated", "scope_mismatch"},
+		{"submission must equal user message", func(scope map[string]any) {
+			scope["submission_message_id"] = "user-99"
+		}, "unassociated", "message_mismatch"},
+	}
+	for _, g := range guards {
+		t.Run(g.name, func(t *testing.T) {
+			scoped := map[string]any{
+				"session_scope_id": "sid_main", "thread_id": "sid_main",
+				"message_id": "assistant-11", "tool_call_id": "tool-11",
+				"submission_message_id": "user-11",
+			}
+			g.mutate(scoped)
+			scopedRec := approvalRecord("ap_fallback_guard")
+			scopedRec["scope"] = scoped
+			scopedRecords, err := parseChatApprovals(approvalsBody(scopedRec))
+			if err != nil || len(scopedRecords) != 1 {
+				t.Fatalf("parse: %+v %v", scopedRecords, err)
+			}
+			if assoc, why := associateChatApproval(&scopedRecords[0], job); assoc != g.want || why != g.why {
+				t.Fatalf("assoc=%q why=%q, want %q/%q", assoc, why, g.want, g.why)
+			}
+		})
+	}
+
+	// A round marked ambiguous must still be refused before the fallback.
+	job.roundAmbiguous = true
+	if assoc, why := associateChatApproval(&records[0], job); assoc != "unassociated" || why != "round_ambiguous" {
+		t.Fatalf("fallback bypassed ambiguity: %q/%q", assoc, why)
+	}
+	job.roundAmbiguous = false
 }
 
 func TestChatApprovalPollingOnlyWhileWaitingAndSingleFlight(t *testing.T) {
