@@ -2,9 +2,12 @@
 //
 //   node internal/web/ui/_muse-approval-card.test.mjs
 //
-// The card is the last line of defence for D8/R30: deny must be first and
-// focused, allow_always must never render, and a non-round association or
-// ineligible turn must have no decision buttons at all.
+// D8 still governs ordering and focus: deny must be first and focused, and a
+// non-round association or ineligible card must have no decision buttons.
+// The old "allow_always must never render" half of D8 was explicitly
+// overturned by the user on 2026-11-29 10:54: the card now offers
+// "总是允许此站点" when (and only when) upstream lists allow_always. Likewise
+// allow_once no longer requires turn_grant_eligible.
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -12,7 +15,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const mod = await import(pathToFileURL(path.join(here, 'js', 'muse.js')).href);
 const {
   museState, museChatJobHTML, museChatApprovalsHTML, museApprovalCardHTML,
-  museApprovalCountdown, museApprovalCardExpired,
+  museApprovalCountdown, museApprovalCardExpired, museApprovalDecisionConfirm,
 } = mod;
 
 const assert = (cond, msg) => {
@@ -29,7 +32,7 @@ const base = {
   scope_keys: ['session_scope_id', 'message_id', 'tool_call_id'],
   decision_options: ['deny', 'allow_once'],
   turn_grant_eligible: true, turn_deny_eligible: true,
-  allow_once: true, deny: true, actionable: true, association: 'round',
+  allow_once: true, allow_always: false, deny: true, actionable: true, association: 'round',
   request_expires_at_ms: 1_900_000_100_000,
 };
 const job = {
@@ -47,6 +50,8 @@ assert(html.indexOf('data-approval-act="deny"') < html.indexOf('data-approval-ac
   'D8: deny is rendered before allow_once');
 assert(html.includes('autofocus'), 'D8: the deny button carries default focus');
 assert(html.includes('你正在代替成员 <b>alice</b>'), 'proxy notice names the member');
+assert(html.includes('是否生效仍需 Muse 确认'), 'card notice says submission still needs Muse confirmation');
+assert(!html.includes('立即生效'), 'card notice does not claim immediate effect');
 assert(html.includes('https://httpbin.org'), 'network origin is shown');
 assert(!html.includes('/post?'), 'path/query is never rendered');
 assert(!html.includes('POST httpbin.org'), 'free-text display is never rendered');
@@ -55,10 +60,84 @@ assert(!html.includes('1900000100000s'), 'expiry seconds do not enter the markup
 assert(html.includes('scope 键（3）'), 'scope keys are collapsible');
 assert(html.includes('approval_id'), 'approval id is collapsible');
 
-// allow_always must never reach the card, even if an older backend leaks it.
-const alwaysHTML = museApprovalCardHTML({ ...base, approval_id: 'ap_always', decision_options: ['deny', 'allow_once', 'allow_always'] }, job);
-assert(!alwaysHTML.includes('allow_always'), 'allow_always is filtered before rendering');
-assert(alwaysHTML.includes('data-approval-act="deny"'), 'other eligible options still render');
+// allow_always is now a first-class button when upstream lists it and the
+// backend says it is allowed. Order stays deny -> allow_once -> allow_always,
+// and only deny may carry autofocus.
+const always = museApprovalCardHTML({
+  ...base, approval_id: 'ap_always',
+  decision_options: ['deny', 'allow_once', 'allow_always'], allow_always: true,
+}, job);
+assert(always.includes('data-approval-act="allow_always"'), 'allow_always rendered when upstream offers it');
+assert(always.includes('>总是允许此站点</button>'), 'allow_always has the persistent-grant label');
+const denyIdx = always.indexOf('data-approval-act="deny"');
+const onceIdx = always.indexOf('data-approval-act="allow_once"');
+const alwaysIdx = always.indexOf('data-approval-act="allow_always"');
+assert(denyIdx >= 0 && denyIdx < onceIdx && onceIdx < alwaysIdx,
+  'button order: deny -> allow_once -> allow_always');
+assert((always.match(/autofocus/g) || []).length === 1, 'exactly one default-focus button');
+const denyBtn = always.slice(denyIdx, always.indexOf('</button>', denyIdx));
+assert(denyBtn.includes('autofocus'), 'deny, not allow_always, carries the default focus');
+const alwaysBtn = always.slice(alwaysIdx, always.indexOf('</button>', alwaysIdx));
+assert(!alwaysBtn.includes('autofocus'), 'allow_always must never autofocus');
+
+// allow_always's confirmation must spell out the persistent grant and must not
+// read like a one-shot allow.
+const alwaysConfirm = museApprovalDecisionConfirm('allow_always', 'alice');
+assert(alwaysConfirm.title.includes('总是允许此站点'), 'allow_always confirm title names the action');
+assert(alwaysConfirm.body.includes('持久授权'), 'allow_always confirm says persistent grant');
+assert(alwaysConfirm.body.includes('以后不再弹出审批'), 'allow_always confirm says future prompts stop');
+assert(alwaysConfirm.body.includes('不是一次性允许'), 'allow_always confirm contrasts with allow_once');
+assert(alwaysConfirm.danger === true, 'allow_always confirmation is marked dangerous');
+for (const [name, confirm] of [
+  ['allow_always', alwaysConfirm],
+  ['allow_once', museApprovalDecisionConfirm('allow_once', 'alice')],
+  ['deny', museApprovalDecisionConfirm('deny', 'alice')],
+]) {
+  assert(confirm.body.includes('确认后将提交决定并写入审计；是否生效仍需 Muse 确认。'),
+    `${name} confirm says submission still needs Muse confirmation`);
+  assert(!confirm.body.includes('立即生效'), `${name} confirm does not claim immediate effect`);
+}
+const onceConfirm = museApprovalDecisionConfirm('allow_once', 'alice');
+assert(onceConfirm.body.includes('只授予本次动作'), 'allow_once confirm stays one-shot');
+assert(!onceConfirm.body.includes('持久授权'), 'allow_once confirm does not claim persistence');
+const denyConfirm = museApprovalDecisionConfirm('deny', 'alice');
+assert(denyConfirm.danger === false && denyConfirm.body.includes('拒绝是安全侧操作'), 'deny confirmation unchanged');
+
+// A leaked allow_always option without the server-computed per-option flag
+// must not become a button (older backend snapshot / forged payload).
+const alwaysFlagMissing = museApprovalCardHTML({
+  ...base, approval_id: 'ap_always_flagless',
+  decision_options: ['deny', 'allow_once', 'allow_always'], allow_always: false,
+}, job);
+assert(!alwaysFlagMissing.includes('data-approval-act="allow_always"'), 'allow_always needs its eligibility flag');
+
+// The reverse: a stale flag without the upstream option must not add a button.
+const alwaysNotOffered = museApprovalCardHTML({
+  ...base, approval_id: 'ap_always_unoffered', allow_always: true,
+}, job);
+assert(!alwaysNotOffered.includes('data-approval-act="allow_always"'), 'allow_always must be in decision_options');
+
+// allow_always alone is enough to make the card actionable, but a card that
+// is not actionable never shows the button even if upstream offered it.
+const onlyAlways = museApprovalCardHTML({
+  ...base, approval_id: 'ap_only_always', deny: false, allow_once: false,
+  decision_options: ['allow_always'], allow_always: true,
+}, job);
+assert(onlyAlways.includes('data-approval-act="allow_always"'), 'allow_always-only card is decidable');
+assert(!onlyAlways.includes('data-approval-act="deny"') && !onlyAlways.includes('data-approval-act="allow_once"'),
+  'allow_always-only card does not invent other buttons');
+const alwaysReadOnly = museApprovalCardHTML({
+  ...base, approval_id: 'ap_always_readonly',
+  decision_options: ['deny', 'allow_once', 'allow_always'], allow_always: true, actionable: false,
+}, job);
+assert(!alwaysReadOnly.includes('data-approval-act'), 'non-actionable card hides every button, including allow_always');
+
+// Core P1 fix: turn_grant_eligible=false no longer hides allow_once.
+const noTurnGrant = museApprovalCardHTML({
+  ...base, approval_id: 'ap_no_grant', turn_grant_eligible: false,
+}, job);
+assert(noTurnGrant.includes('data-approval-act="allow_once"'), 'allow_once does not require turn_grant_eligible');
+assert(noTurnGrant.includes('data-approval-act="deny"'), 'deny still renders independently');
 
 // Session-only / unassociated cards are read-only when the Option C gates fail.
 const session = museApprovalCardHTML({ ...base, approval_id: 'ap_session', association: 'session', actionable: false }, job);
@@ -67,16 +146,21 @@ assert(session.includes('仅同会话 · 只读'), 'session-only badge');
 assert(session.includes('仅同会话关联（非工具级）'), 'read-only session card explains the session-level binding');
 
 // A gated session-level card (Option C) IS actionable, but must say loudly
-// that it is bound at session level, not at tool-call level.
-const sessionActionable = museApprovalCardHTML({ ...base, approval_id: 'ap_session_ok', association: 'session', actionable: true }, job);
+// that it is bound at session level, not at tool-call level. All three options
+// are available because the card is decidable and upstream offered them.
+const sessionActionable = museApprovalCardHTML({
+  ...base, approval_id: 'ap_session_ok', association: 'session', actionable: true,
+  decision_options: ['deny', 'allow_once', 'allow_always'], allow_always: true,
+}, job);
 assert(sessionActionable.includes('data-approval-act="deny"'), 'session-level actionable card has deny');
 assert(sessionActionable.includes('data-approval-act="allow_once"'), 'session-level actionable card has allow_once');
-assert(sessionActionable.indexOf('data-approval-act="deny"') < sessionActionable.indexOf('data-approval-act="allow_once"'),
-  'session-level card keeps deny first');
+assert(sessionActionable.includes('data-approval-act="allow_always"'), 'session-level actionable card has allow_always');
+assert(sessionActionable.indexOf('data-approval-act="deny"') < sessionActionable.indexOf('data-approval-act="allow_once"') &&
+  sessionActionable.indexOf('data-approval-act="allow_once"') < sessionActionable.indexOf('data-approval-act="allow_always"'),
+  'session-level card keeps deny -> allow_once -> allow_always order');
 assert(sessionActionable.includes('会话级绑定 · 非工具级'), 'session-level actionable badge names the binding');
 assert(!sessionActionable.includes('仅同会话 · 只读'), 'actionable session card is not labelled read-only');
 assert(sessionActionable.includes('按<b>会话级</b>关联提供决策（非工具级）'), 'session-level card shows a visible non-tool-call notice');
-assert(!sessionActionable.includes('allow_always'), 'session-level card never offers allow_always');
 const unassociated = museApprovalCardHTML({ ...base, approval_id: 'ap_unassoc', association: 'unassociated', actionable: false }, job);
 assert(!unassociated.includes('data-approval-act'), 'unassociated card has no buttons');
 assert(unassociated.includes('未关联 · 只读'), 'unassociated badge');
@@ -84,7 +168,8 @@ assert(unassociated.includes('未关联 · 只读'), 'unassociated badge');
 // Eligibility is authoritative per button.
 const denyOnly = museApprovalCardHTML({ ...base, approval_id: 'ap_deny', allow_once: false }, job);
 assert(denyOnly.includes('data-approval-act="deny"'), 'deny eligible');
-assert(!denyOnly.includes('data-approval-act="allow_once"'), 'turn_grant_eligible=false hides allow_once');
+assert(!denyOnly.includes('data-approval-act="allow_once"'), 'allow_once=false hides allow_once');
+assert(!denyOnly.includes('data-approval-act="allow_always"'), 'missing allow_always option hides allow_always');
 const allowOnly = museApprovalCardHTML({ ...base, approval_id: 'ap_allow', deny: false }, job);
 assert(allowOnly.includes('data-approval-act="allow_once"'), 'allow_once eligible');
 assert(!allowOnly.includes('data-approval-act="deny"'), 'turn_deny_eligible=false hides deny');

@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -29,8 +30,9 @@ const (
 	ChatProbeVariantDecisionOnly = "decision_only"
 	ChatProbeVariantEmpty        = "empty"
 
-	ChatProbeDecisionDeny      = "deny"
-	ChatProbeDecisionAllowOnce = "allow_once"
+	ChatProbeDecisionDeny        = "deny"
+	ChatProbeDecisionAllowOnce   = "allow_once"
+	ChatProbeDecisionAllowAlways = "allow_always"
 )
 
 var chatApprovalIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,256}$`)
@@ -83,12 +85,24 @@ func callApprovalsService(ctx context.Context, sess chatProbeSession, timeout ti
 // chat-id or job lookup: the caller must pass the session it already validated
 // and pinned (DecideApproval does). Keeping it unexported and off the HTTP
 // mux is deliberate — there is no second, less-guarded decision entry point.
-// decision must be deny or allow_once; allow_always is unreachable. variant
+// decision must be deny, allow_once or allow_always. allow_always was blocked
+// here by the old D8 rule ("the console never provides a persistent grant");
+// the user explicitly overturned that rule on 2026-11-29 10:54 and asked for
+// both "allow once" and "always allow this site" on the card, so the
+// prohibition must not survive as a hidden service-layer rejection. variant
 // selects exactly one of the three documented request-body candidates:
 //
 //	with_id       {"approval_id":"...","decision":"..."}
 //	decision_only {"decision":"..."}
 //	empty         {}
+//
+// allow_always uses with_id exactly like allow_once. The approval record
+// carries the grant scope in its own decision_options entry (the probe saw
+// label.kind=allow_always_scoped, label.scope=destination_domain); the
+// top-level allow_always_scope / always_allow_registrable_domain fields were
+// null, so there is no scope value for the console to send. The decide body
+// must stay the same two-field shape; live verification of the upstream
+// effect is still pending.
 //
 // A 2xx only means the request was accepted. The caller must re-run the list
 // (and watch history) to see whether the decision took effect.
@@ -104,19 +118,41 @@ type chatWriteNotifySession interface {
 	serviceCallNotify(ctx context.Context, service int, verb, path string, body []byte, onWrite func()) (*appResponse, error)
 }
 
+// chatProbeTransportError keeps the write-phase distinction the decision path
+// needs: writeStarted=false means no request frame reached the WebSocket (a
+// deadline expiry there is a clean, retryable expiry); writeStarted=true means
+// the POST may have reached upstream, so the outcome is unknown and must not
+// be reported as a confirmed expiry.
+type chatProbeTransportError struct {
+	err          error
+	writeStarted bool
+}
+
+func (e *chatProbeTransportError) Error() string { return e.err.Error() }
+func (e *chatProbeTransportError) Unwrap() error { return e.err }
+
 // probeDecideOnSessionNotify is probeDecideOnSession with a write-start hook.
 // onWrite is guaranteed to be called exactly once on every return path, so a
 // caller holding a lock for the final check can release it safely.
 func probeDecideOnSessionNotify(ctx context.Context, sess chatProbeSession, approvalID, decision, variant string, onWrite func()) (*ChatProbeResult, error) {
 	var once sync.Once
-	notify := func() {
+	var writeStarted atomic.Bool
+	release := func() {
 		once.Do(func() {
 			if onWrite != nil {
 				onWrite()
 			}
 		})
 	}
-	defer notify()
+	// The transport invokes this only once it has reached the WebSocket
+	// write (or, for a non-notify session, immediately before the call). The
+	// deferred release fires on every path, including validation and lock
+	// timeout, so the caller's job lock is always released.
+	markWriteStarted := func() {
+		writeStarted.Store(true)
+		release()
+	}
+	defer release()
 
 	approvalID = strings.TrimSpace(approvalID)
 	if !chatApprovalIDPattern.MatchString(approvalID) {
@@ -124,9 +160,7 @@ func probeDecideOnSessionNotify(ctx context.Context, sess chatProbeSession, appr
 	}
 	decision = strings.ToLower(strings.TrimSpace(decision))
 	switch decision {
-	case ChatProbeDecisionDeny, ChatProbeDecisionAllowOnce:
-	case "allow_always":
-		return nil, admissionErr(400, "probe_allow_always_forbidden", 0)
+	case ChatProbeDecisionDeny, ChatProbeDecisionAllowOnce, ChatProbeDecisionAllowAlways:
 	default:
 		return nil, admissionErr(400, "invalid_decision", 0)
 	}
@@ -152,13 +186,13 @@ func probeDecideOnSessionNotify(ctx context.Context, sess chatProbeSession, appr
 	var resp *appResponse
 	var err error
 	if notifySess, ok := sess.(chatWriteNotifySession); ok {
-		resp, err = notifySess.serviceCallNotify(cctx, chatProbeService, http.MethodPost, path, body, notify)
+		resp, err = notifySess.serviceCallNotify(cctx, chatProbeService, http.MethodPost, path, body, markWriteStarted)
 	} else {
-		notify()
+		markWriteStarted()
 		resp, err = sess.serviceCall(cctx, chatProbeService, http.MethodPost, path, body)
 	}
 	if err != nil {
-		return nil, err
+		return nil, &chatProbeTransportError{err: err, writeStarted: writeStarted.Load()}
 	}
 	return &ChatProbeResult{
 		Service: chatProbeService, Status: resp.Status, Body: resp.Body,

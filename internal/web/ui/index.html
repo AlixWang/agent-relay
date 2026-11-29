@@ -777,7 +777,7 @@
               <label class="switch" title="默认关闭；开启后仍需逐条手动决策">
                 <input type="checkbox" id="mchatApproval"><span></span>允许在控制台代批
               </label>
-              <p class="muted xs">与“直接对话”开关独立，默认关闭。开启后卡片只提供“拒绝”和“允许一次”，永不提供 allow_always；每条决策都会写入审计（actor=admin，无法区分具体操作员）。不确定时请去 Muse 处理。</p>
+              <p class="muted xs">与“直接对话”开关独立，默认关闭。开启后，符合条件的卡片可以提供持久的站点授权（“总是允许此站点”），每次使用都要在确认弹窗里单独确认；其余卡片提供“拒绝”和“允许一次”。每条决策都会写入审计（actor=admin，无法区分具体操作员）。不确定时请去 Muse 处理。</p>
             </div>
             <div class="row-btns"><span class="badge muted" id="mchatRuntime">—</span><a id="mchatRuntimeLink" href="#muse">运行时开关</a></div>
             <div class="modal-foot"><button type="button" class="btn btn-ghost" id="mchatDisable">停用直接对话</button><button type="button" class="btn btn-outline" data-close>关闭</button></div>
