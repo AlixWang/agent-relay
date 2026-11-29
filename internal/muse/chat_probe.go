@@ -29,8 +29,9 @@ const (
 	ChatProbeVariantDecisionOnly = "decision_only"
 	ChatProbeVariantEmpty        = "empty"
 
-	ChatProbeDecisionDeny      = "deny"
-	ChatProbeDecisionAllowOnce = "allow_once"
+	ChatProbeDecisionDeny        = "deny"
+	ChatProbeDecisionAllowOnce   = "allow_once"
+	ChatProbeDecisionAllowAlways = "allow_always"
 )
 
 var chatApprovalIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,256}$`)
@@ -83,12 +84,24 @@ func callApprovalsService(ctx context.Context, sess chatProbeSession, timeout ti
 // chat-id or job lookup: the caller must pass the session it already validated
 // and pinned (DecideApproval does). Keeping it unexported and off the HTTP
 // mux is deliberate — there is no second, less-guarded decision entry point.
-// decision must be deny or allow_once; allow_always is unreachable. variant
+// decision must be deny, allow_once or allow_always. allow_always was blocked
+// here by the old D8 rule ("the console never provides a persistent grant");
+// the user explicitly overturned that rule on 2026-11-29 10:54 and asked for
+// both "allow once" and "always allow this site" on the card, so the
+// prohibition must not survive as a hidden service-layer rejection. variant
 // selects exactly one of the three documented request-body candidates:
 //
 //	with_id       {"approval_id":"...","decision":"..."}
 //	decision_only {"decision":"..."}
 //	empty         {}
+//
+// allow_always uses with_id exactly like allow_once. The approval record
+// carries the grant scope in its own decision_options entry (the probe saw
+// label.kind=allow_always_scoped, label.scope=destination_domain); the
+// top-level allow_always_scope / always_allow_registrable_domain fields were
+// null, so there is no scope value for the console to send. The decide body
+// must stay the same two-field shape; live verification of the upstream
+// effect is still pending.
 //
 // A 2xx only means the request was accepted. The caller must re-run the list
 // (and watch history) to see whether the decision took effect.
@@ -124,9 +137,7 @@ func probeDecideOnSessionNotify(ctx context.Context, sess chatProbeSession, appr
 	}
 	decision = strings.ToLower(strings.TrimSpace(decision))
 	switch decision {
-	case ChatProbeDecisionDeny, ChatProbeDecisionAllowOnce:
-	case "allow_always":
-		return nil, admissionErr(400, "probe_allow_always_forbidden", 0)
+	case ChatProbeDecisionDeny, ChatProbeDecisionAllowOnce, ChatProbeDecisionAllowAlways:
 	default:
 		return nil, admissionErr(400, "invalid_decision", 0)
 	}

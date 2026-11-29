@@ -148,10 +148,10 @@ func TestChatApprovalParseSafeProjectionAndOptionShapes(t *testing.T) {
 	if v.Method != "POST" || v.Path != "https://httpbin.org" {
 		t.Fatalf("projection: %+v", v)
 	}
-	if strings.Join(v.DecisionOptions, ",") != "deny,allow_once" {
+	if strings.Join(v.DecisionOptions, ",") != "deny,allow_once,allow_always" {
 		t.Fatalf("safe options: %+v", v.DecisionOptions)
 	}
-	if !v.AllowOnce || !v.Deny || !v.Actionable || v.Association != "round" {
+	if !v.AllowOnce || !v.AllowAlways || !v.Deny || !v.Actionable || v.Association != "round" {
 		t.Fatalf("eligible round view: %+v", v)
 	}
 	if got := strings.Join(v.ScopeKeys, ","); got != "message_id,session_scope_id,thread_id,tool_call_id" {
@@ -164,27 +164,38 @@ func TestChatApprovalParseSafeProjectionAndOptionShapes(t *testing.T) {
 		}
 	}
 
+	// allow_always alone is now a decidable single-button card: the user
+	// explicitly asked for it on 2026-11-29, overturning the old D8 ban. It
+	// is still limited to what upstream actually offered.
 	allowAlwaysOnly := approvalRecord("ap_2")
 	allowAlwaysOnly["decision_options"] = []any{"allow_always"}
+	allowAlwaysOnly["turn_grant_eligible"] = false
 	allowAlwaysOnly["scope"] = map[string]any{"session_scope_id": "sid_main", "message_id": "user-11", "tool_call_id": "tool-1"}
 	records, err = parseChatApprovals(approvalsBody(allowAlwaysOnly))
 	if err != nil {
 		t.Fatalf("parse allow_always: %v", err)
 	}
 	views = buildApprovalViews(records, testApprovalJob(), testApprovalNow())
-	if len(views) != 1 || len(views[0].DecisionOptions) != 0 || views[0].Actionable {
-		t.Fatalf("allow_always-only must be read-only: %+v", views)
+	if len(views) != 1 || strings.Join(views[0].DecisionOptions, ",") != "allow_always" ||
+		!views[0].AllowAlways || views[0].AllowOnce || views[0].Deny || !views[0].Actionable {
+		t.Fatalf("allow_always-only must be decidable: %+v", views)
 	}
 
-	missing := map[string]any{"approval_id": "ap_3", "status": "pending",
-		"decision_options": []any{"deny", "allow_once"}}
+	// Missing turn eligibility no longer hides allow_once (turn_grant_eligible
+	// is not the allow_once gate). Deny still needs turn_deny_eligible, so it
+	// stays hidden here. This is the core behaviour change of this task.
+	missing := approvalRecord("ap_3")
+	missing["decision_options"] = []any{"deny", "allow_once"}
+	delete(missing, "turn_grant_eligible")
+	delete(missing, "turn_deny_eligible")
 	records, err = parseChatApprovals(approvalsBody(missing))
 	if err != nil {
 		t.Fatalf("parse missing: %v", err)
 	}
 	views = buildApprovalViews(records, testApprovalJob(), testApprovalNow())
-	if len(views) != 1 || views[0].AllowOnce || views[0].Deny || views[0].Actionable {
-		t.Fatalf("missing eligibility must be read-only: %+v", views)
+	if len(views) != 1 || !views[0].AllowOnce || views[0].AllowAlways || views[0].Deny || !views[0].Actionable ||
+		views[0].TurnGrantEligible || views[0].TurnDenyEligible {
+		t.Fatalf("allow_once must not require turn_grant_eligible: %+v", views)
 	}
 
 	noStatus := approvalRecord("ap_4")
@@ -340,8 +351,8 @@ func TestChatApprovalSessionLevelBinding(t *testing.T) {
 	if v.Association == "round" {
 		t.Fatal("session-level binding must not be reported as round/tool-level")
 	}
-	if got := strings.Join(v.DecisionOptions, ","); got != "deny,allow_once" {
-		t.Fatalf("allow_always must never be offered and deny must lead: %q", got)
+	if got := strings.Join(v.DecisionOptions, ","); got != "deny,allow_once,allow_always" {
+		t.Fatalf("deny must lead and allow_always must be offered when upstream lists it: %q", got)
 	}
 }
 
@@ -850,8 +861,14 @@ func TestChatApprovalDecisionValidationAndAuditFailClosed(t *testing.T) {
 	env.enableApprovalAccess(t)
 	view, sess, _, decideCalls := startApprovalRig(t, env, 200, false)
 
-	if _, err := env.svc.DecideApproval(context.Background(), view.ChatID, "ap_1", "allow_always"); err == nil || approvalAdmission(t, err).Code != "allow_always_forbidden" {
-		t.Fatalf("allow_always: %v", err)
+	// allow_always is now an admitted decision (see
+	// TestChatApprovalDecisionBroadenedOptionsReachWire). The kinds the
+	// product still does not offer must stay rejected before any upstream
+	// call.
+	for _, decision := range []string{"allow_session", "allow_today", "deny_always"} {
+		if _, err := env.svc.DecideApproval(context.Background(), view.ChatID, "ap_1", decision); err == nil || approvalAdmission(t, err).Code != "invalid_decision" {
+			t.Fatalf("%s must stay unsupported: %v", decision, err)
+		}
 	}
 	if _, err := env.svc.DecideApproval(context.Background(), view.ChatID, "bad/id", "deny"); err == nil || approvalAdmission(t, err).Code != "invalid_approval_id" {
 		t.Fatalf("bad id: %v", err)
@@ -877,6 +894,125 @@ func TestChatApprovalDecisionValidationAndAuditFailClosed(t *testing.T) {
 		t.Fatalf("upstream decide was called despite audit failure: %d", posts)
 	}
 	_ = decideCalls
+}
+
+// TestChatApprovalDecisionBroadenedOptionsReachWire pins the two new
+// admission rules from the 2026-11-29 task:
+//   - allow_once is offered/admitted with turn_grant_eligible=false as long as
+//     upstream decision_options lists it;
+//   - allow_always is offered/admitted when upstream lists it, and reaches the
+//     wire as the same with_id body (the approval carries its scope; the
+//     console has no scope field to send).
+//
+// A 409 from the fake upstream proves the decision passed every local gate and
+// started the POST without starting the asynchronous confirmer.
+func TestChatApprovalDecisionBroadenedOptionsReachWire(t *testing.T) {
+	tests := []struct {
+		name     string
+		decision string
+		wantBody string
+	}{
+		{"allow_once ignores turn_grant_eligible", ChatProbeDecisionAllowOnce, `{"approval_id":"ap_1","decision":"allow_once"}`},
+		{"allow_always reaches wire", ChatProbeDecisionAllowAlways, `{"approval_id":"ap_1","decision":"allow_always"}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newChatTestEnv(t)
+			env.enableApprovalAccess(t)
+			rec := approvalRecord("ap_1")
+			rec["turn_grant_eligible"] = false
+			sess := &fakeChatSession{resolvedSID: "sid_main"}
+			sess.serviceFn = func(_ int, verb, path string, _ []byte) (*appResponse, error) {
+				switch {
+				case verb == http.MethodGet && path == "/approvals":
+					return &appResponse{Status: 200, Body: approvalsBody(rec), EndBody: true}, nil
+				case verb == http.MethodPost && strings.HasSuffix(path, "/decide"):
+					return &appResponse{Status: http.StatusConflict, Body: []byte(`{}`), EndBody: true}, nil
+				}
+				return &appResponse{Status: 200, Body: []byte(`{}`), EndBody: true}, nil
+			}
+			job := testApprovalJobFor(env, "mc_allow_"+tc.decision, ChatStatusWaiting, sess)
+			installApprovalJob(env, job)
+
+			records, err := parseChatApprovals(approvalsBody(rec))
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			views := buildApprovalViews(records, job, testApprovalNow())
+			if len(views) != 1 {
+				t.Fatalf("views: %+v", views)
+			}
+			v := views[0]
+			if v.TurnGrantEligible || !v.AllowOnce || !v.AllowAlways || !v.Actionable {
+				t.Fatalf("card must offer allow_once and allow_always without turn_grant_eligible: %+v", v)
+			}
+			if got := strings.Join(v.DecisionOptions, ","); got != "deny,allow_once,allow_always" {
+				t.Fatalf("button order: %q", got)
+			}
+
+			_, err = env.svc.DecideApproval(context.Background(), job.ID, "ap_1", tc.decision)
+			if ce := approvalAdmission(t, err); ce.Code != "approval_conflict" {
+				t.Fatalf("decision got %+v, want approval_conflict", ce)
+			}
+			post := ""
+			sess.mu.Lock()
+			for _, c := range sess.serviceCalls {
+				if c.verb == http.MethodPost {
+					post = c.body
+				}
+			}
+			sess.mu.Unlock()
+			if post != tc.wantBody {
+				t.Fatalf("decide body = %q, want %q", post, tc.wantBody)
+			}
+			// Both audit rows keep the existing shape: decision, binding and
+			// result only; no payload/command text.
+			for _, action := range []string{"muse.chat.approval_deciding", "muse.chat.approval_decided"} {
+				rows, aerr := env.st.ListAudit("", action, 0, 100)
+				if aerr != nil {
+					t.Fatalf("list audit %s: %v", action, aerr)
+				}
+				found := false
+				for _, row := range rows {
+					if strings.Contains(row.Detail, "decision="+tc.decision) &&
+						strings.Contains(row.Detail, "binding=session") {
+						found = true
+					}
+					for _, forbidden := range []string{"never-show", "curl secret", "/post"} {
+						if strings.Contains(row.Detail, forbidden) {
+							t.Fatalf("%s audit leaked %q: %q", action, forbidden, row.Detail)
+						}
+					}
+				}
+				if !found {
+					t.Fatalf("%s missing decision=%s binding=session: %+v", action, tc.decision, rows)
+				}
+			}
+		})
+	}
+}
+
+func TestChatApprovalDecisionAllowedPerOption(t *testing.T) {
+	rec := &chatApprovalRecord{
+		hasOptions:   true,
+		offered:      map[string]bool{"deny": true, "allow_once": true},
+		grantPresent: true, grantOK: false,
+		denyPresent: true, denyOK: true,
+	}
+	rec.recompute()
+	// turn_grant_eligible=false must not block allow_once.
+	if err := approvalDecisionAllowed(rec, ChatProbeDecisionAllowOnce); err != nil {
+		t.Fatalf("allow_once rejected with turn_grant_eligible=false: %v", err)
+	}
+	// An option absent from decision_options stays rejected.
+	if err := approvalDecisionAllowed(rec, ChatProbeDecisionAllowAlways); err == nil || approvalAdmission(t, err).Code != "decision_not_allowed" {
+		t.Fatalf("allow_always absent from options: %v", err)
+	}
+	rec.offered[ChatProbeDecisionAllowAlways] = true
+	rec.recompute()
+	if err := approvalDecisionAllowed(rec, ChatProbeDecisionAllowAlways); err != nil {
+		t.Fatalf("allow_always offered but rejected: %v", err)
+	}
 }
 
 func TestChatApprovalDecisionAuditRecordsBinding(t *testing.T) {

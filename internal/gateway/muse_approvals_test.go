@@ -126,10 +126,19 @@ func TestMuseApprovalAccessAndDecisionFlow(t *testing.T) {
 	if code != 400 || out["code"] != "unknown_field" {
 		t.Fatalf("body whitelist: %d %+v", code, out)
 	}
+	// allow_always is accepted by the body whitelist and the service now; the
+	// missing chat is therefore reached and maps to 404. The old
+	// "allow_always_forbidden" rejection encoded the overturned D8 rule.
 	code, out = f.doAuth(t, "POST", "/admin/muse/chat/mc_missing/approvals/ap_1/decide",
 		map[string]any{"decision": "allow_always"}, admin)
-	if code != 400 || out["code"] != "allow_always_forbidden" {
-		t.Fatalf("allow_always: %d %+v", code, out)
+	if code != 404 || out["code"] != "unknown_chat" {
+		t.Fatalf("allow_always pre-admission: %d %+v", code, out)
+	}
+	// Kinds the product still does not offer stay rejected before lookup.
+	code, out = f.doAuth(t, "POST", "/admin/muse/chat/mc_missing/approvals/ap_1/decide",
+		map[string]any{"decision": "allow_session"}, admin)
+	if code != 400 || out["code"] != "invalid_decision" {
+		t.Fatalf("allow_session: %d %+v", code, out)
 	}
 
 	// The separate approval switch defaults off: a live job must still 403.
@@ -169,6 +178,17 @@ func TestMuseApprovalAccessAndDecisionFlow(t *testing.T) {
 	appr, _ := out["approval"].(map[string]any)
 	if appr == nil || appr["approval_id"] != "ap_1" || appr["association"] != "round" {
 		t.Fatalf("decide projection: %+v", out)
+	}
+	// allow_always is a first-class decision now: it must pass the same gates
+	// and reach the upstream decide call (the mock still lists it as pending,
+	// so the service re-admits it on the fresh list).
+	code, out = f.doAuth(t, "POST", "/admin/muse/chat/"+chatID+"/approvals/ap_1/decide",
+		map[string]any{"decision": "allow_always"}, admin)
+	if code != 200 || out["ok"] != true || out["state"] != "submitted" {
+		t.Fatalf("allow_always submitted: %d %+v", code, out)
+	}
+	if got := mock.decideCalls.Load(); got != 2 {
+		t.Fatalf("upstream decide calls = %d, want 2 (deny + allow_always)", got)
 	}
 	// The resolved audit must not contain scope/payload/path content.
 	rows, err := f.srv.st.ListAudit("", "muse.chat.approval_decided", 0, 10)

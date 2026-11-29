@@ -4,7 +4,14 @@ package muse
 // pending Muse runtime approvals only while a direct-chat job is waiting,
 // projects them into metadata-only view records, associates them with the
 // current turn, and (when the member's approval switch is on) submits one
-// operator-chosen deny/allow_once decision.
+// operator-chosen deny/allow_once/allow_always decision.
+//
+// The old D8 red line said the console would never offer allow_always. The
+// user explicitly overturned it on 2026-11-29 10:54 ("the card must have both
+// allow once and always allow, not only allow once"), after the native Muse
+// card was confirmed to offer allow_once even when turn_grant_eligible=false.
+// This is an intentional product decision, not a silent relaxation of the
+// guardrail.
 //
 // Deliberate data boundary: payload, observed_command, cmdline_paths, reason,
 // rich_explanation, file paths and any other upstream text are parsed only to
@@ -67,10 +74,11 @@ type ChatApprovalView struct {
 	Path               string   `json:"path,omitempty"` // scheme://host for network methods only
 	RequestExpiresAtMS int64    `json:"request_expires_at_ms,omitempty"`
 	ScopeKeys          []string `json:"scope_keys"`
-	DecisionOptions    []string `json:"decision_options"` // safe kinds only: deny, allow_once
+	DecisionOptions    []string `json:"decision_options"` // safe kinds only: deny, allow_once, allow_always
 	TurnGrantEligible  bool     `json:"turn_grant_eligible"`
 	TurnDenyEligible   bool     `json:"turn_deny_eligible"`
 	AllowOnce          bool     `json:"allow_once"`
+	AllowAlways        bool     `json:"allow_always"`
 	Deny               bool     `json:"deny"`
 	Actionable         bool     `json:"actionable"`
 	Association        string   `json:"association"` // round | session | unassociated
@@ -252,17 +260,33 @@ func decodeChatApproval(raw json.RawMessage) (*chatApprovalRecord, error) {
 func (r *chatApprovalRecord) recompute() {
 	r.view.TurnGrantEligible = r.grantPresent && r.grantOK
 	r.view.TurnDenyEligible = r.denyPresent && r.denyOK
-	r.view.AllowOnce = r.hasOptions && r.offered["allow_once"] && r.view.TurnGrantEligible
+	// turn_grant_eligible=false does NOT make allow_once unavailable. It is an
+	// upstream hint about turn-level grant bookkeeping, not an availability
+	// flag for the options list. Evidence: approval 35127739 (2026-11-29
+	// 10:47, chat mc_b3f0d3945fa5a5ae) had turn_grant_eligible=false while
+	// the native Muse card still showed "Allow once" for the exact same
+	// short_explanation, and the upstream options list contained allow_once.
+	// The console therefore follows decision_options for allow_once;
+	// approvalDecisionAllowed applies the same rule on the decide path.
+	r.view.AllowOnce = r.hasOptions && r.offered[ChatProbeDecisionAllowOnce]
+	// The explicit product decision of 2026-11-29 10:54: expose the scoped
+	// persistent grant as well. This deliberately overturns the old D8 red
+	// line "the console never provides allow_always". It is still limited to
+	// what upstream actually offered: no option, no button.
+	r.view.AllowAlways = r.hasOptions && r.offered[ChatProbeDecisionAllowAlways]
 	r.view.Deny = r.hasOptions && r.offered["deny"] && r.view.TurnDenyEligible
-	// Only the two decision kinds the product may ever send are exposed. In
-	// particular allow_always (and any broader allow_*) is dropped here, even
-	// if the upstream offered it, and never reaches the console.
-	safe := make([]string, 0, 2)
+	// Only these three decision kinds may ever be sent. allow_session,
+	// allow_today and deny_always stay dropped even if upstream offers them.
+	// The order is the card order: deny -> allow_once -> allow_always.
+	safe := make([]string, 0, 3)
 	if r.hasOptions && r.offered["deny"] {
 		safe = append(safe, ChatProbeDecisionDeny)
 	}
-	if r.hasOptions && r.offered["allow_once"] {
+	if r.hasOptions && r.offered[ChatProbeDecisionAllowOnce] {
 		safe = append(safe, ChatProbeDecisionAllowOnce)
+	}
+	if r.hasOptions && r.offered[ChatProbeDecisionAllowAlways] {
+		safe = append(safe, ChatProbeDecisionAllowAlways)
 	}
 	r.view.DecisionOptions = safe
 }
@@ -772,7 +796,7 @@ func buildApprovalViews(records []chatApprovalRecord, job *ChatJob, now time.Tim
 			v.State = chatApprovalStateExpired
 			v.Actionable = false
 		} else {
-			v.Actionable = pending && approvalBindingActionable(assoc, reason) && (v.AllowOnce || v.Deny)
+			v.Actionable = pending && approvalBindingActionable(assoc, reason) && (v.AllowOnce || v.AllowAlways || v.Deny)
 		}
 		if v.ScopeKeys == nil {
 			v.ScopeKeys = []string{}
@@ -1219,12 +1243,12 @@ func (s *Service) DecideApproval(ctx context.Context, chatID, approvalID, decisi
 		return nil, admissionErr(400, "invalid_approval_id", 0)
 	}
 	switch decision {
-	case ChatProbeDecisionDeny, ChatProbeDecisionAllowOnce:
-	case "allow_always":
-		// Same service-layer guardrail as the private decide helper:
-		// long-lived grants are unreachable from the console, not merely
-		// hidden in the UI.
-		return nil, admissionErr(400, "allow_always_forbidden", 0)
+	case ChatProbeDecisionDeny, ChatProbeDecisionAllowOnce, ChatProbeDecisionAllowAlways:
+		// allow_always is allowed on purpose. The user explicitly authorized
+		// it on 2026-11-29 10:54 and overturned the earlier D8 rule that the
+		// console must never issue a persistent grant. The old
+		// "allow_always_forbidden" rejection here was that rule, so it has
+		// been removed rather than left as a hidden contradiction of the UI.
 	default:
 		return nil, admissionErr(400, "invalid_decision", 0)
 	}
@@ -1467,8 +1491,12 @@ func (s *Service) DecideApproval(ctx context.Context, chatID, approvalID, decisi
 	}
 }
 
-// approvalDecisionAllowed checks the decision against the options and turn
-// eligibility carried by the freshly fetched record.
+// approvalDecisionAllowed checks the decision against the options carried by
+// the freshly fetched record. Admission is per-option: turn_grant_eligible is
+// not consulted for allow_once or allow_always, because it is an upstream
+// hint about turn-level grant bookkeeping, not the list of options the console
+// was offered. Any option absent from decision_options stays rejected, and the
+// binding/pending/expiry gates are still enforced by the caller.
 func approvalDecisionAllowed(rec *chatApprovalRecord, decision string) error {
 	if rec == nil {
 		return admissionErr(409, "approval_not_pending", 0)
@@ -1480,6 +1508,13 @@ func approvalDecisionAllowed(rec *chatApprovalRecord, decision string) error {
 		}
 	case ChatProbeDecisionAllowOnce:
 		if !rec.view.AllowOnce {
+			return admissionErr(403, "decision_not_allowed", 0)
+		}
+	case ChatProbeDecisionAllowAlways:
+		// Persistent destination-domain grant, explicitly requested by the
+		// user on 2026-11-29 10:54. It is admitted only when the fresh
+		// upstream list still offers allow_always.
+		if !rec.view.AllowAlways {
 			return admissionErr(403, "decision_not_allowed", 0)
 		}
 	}

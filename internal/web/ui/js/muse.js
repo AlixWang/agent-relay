@@ -749,7 +749,6 @@ const CHAT_CODE_TEXT = {
   chat_not_waiting: '该对话当前不在等待回复的审批窗口，不能决策。',
   approval_unassociated: '该审批未关联到本轮对话，不能在控制台决策。',
   decision_not_allowed: '当前 eligibility 不允许这个决策；卡片已刷新。',
-  allow_always_forbidden: '不允许长期授权（allow_always）；只能拒绝或允许一次。',
   approval_conflict: '上游返回冲突：审批可能已被他人处理；请刷新后去 Muse 核对。',
   muse_approval_failed: '上游拒绝了本次决策请求，未生效。',
   muse_approval_unknown: '决策传输失败，状态未知；请去 Muse 核对，不要重复提交。',
@@ -976,18 +975,31 @@ export function museApprovalCardHTML(a, job) {
     ? `<details class="mchat-approval-details"><summary>scope 键（${scopeKeys.length}）</summary><code>${scopeKeys.map(esc).join(' · ')}</code></details>`
     : '';
   const path = a.path ? `<div class="mchat-approval-meta"><span>目标</span><code>${esc(a.path)}</code></div>` : '';
-  // Defensive filter: the server already drops broad grants, and the card
-  // must never render allow_always even if an older backend sends it.
-  const options = ((a && a.decision_options) || []).filter((k) => k === 'deny' || k === 'allow_once');
+  // The old D8 rule ("the console never renders allow_always") was explicitly
+  // overturned by the user on 2026-11-29 10:54: the card must offer both
+  // "allow once" and "always allow this site". The defensive filter still
+  // admits only the three kinds the backend may send, and each button also
+  // needs its server-computed per-option flag, so an absent option never
+  // becomes a button.
+  const options = ((a && a.decision_options) || []).filter((k) => k === 'deny' || k === 'allow_once' || k === 'allow_always');
   const eligible = !!(a && a.actionable) && !frozen && state === 'pending';
   const deny = eligible && options.includes('deny') && !!a.deny && !!a.turn_deny_eligible;
-  const allowOnce = eligible && options.includes('allow_once') && !!a.allow_once && !!a.turn_grant_eligible;
+  // turn_grant_eligible is NOT a gate for allow_once: it is an upstream hint
+  // about turn-level grant bookkeeping, not an availability flag for the
+  // options list. The 2026-11-29 probe (approval 35127739) had
+  // turn_grant_eligible=false while Muse's native card still offered
+  // "Allow once" and upstream listed allow_once.
+  const allowOnce = eligible && options.includes('allow_once') && !!a.allow_once;
+  const allowAlways = eligible && options.includes('allow_always') && !!a.allow_always;
   const btn = (kind, label, cls, autofocus) =>
     `<button type="button" class="btn btn-sm ${cls}" data-approval-act="${kind}" data-approval-id="${esc(id)}" data-chat-id="${esc(job.chat_id)}"${busy ? ' disabled' : ''}${autofocus ? ' autofocus' : ''}>${label}</button>`;
   const buttons = [];
-  // D8: deny first, allow_once second, and the first button carries focus.
+  // Order and focus are unchanged from D8: deny first and focused, then
+  // allow_once, then the persistent allow_always last. allow_always must
+  // never become the default focus.
   if (deny) buttons.push(btn('deny', '拒绝', 'btn-danger', true));
   if (allowOnce) buttons.push(btn('allow_once', '允许一次', 'btn-outline', false));
+  if (allowAlways) buttons.push(btn('allow_always', '总是允许此站点', 'btn-outline', false));
   let readOnly = '';
   if (!buttons.length) {
     if (state !== 'pending') readOnly = '该审批当前不可重复决策。';
@@ -1189,8 +1201,33 @@ export function museChatJobsHTML(jobs, prevSeen) {
   return (jobs || []).map((j) => museChatJobHTML(j, animate && !prevSeen.has(j.chat_id))).join('');
 }
 
+// museApprovalDecisionConfirm builds the blocking confirmation for one
+// approval decision. It is exported for the UI test lane so the
+// allow_always wording (persistent grant, not a one-shot allow) is pinned.
+export function museApprovalDecisionConfirm(decision, peer) {
+  const allowAlways = decision === 'allow_always';
+  const label = decision === 'deny' ? '拒绝' : allowAlways ? '总是允许此站点' : '允许一次';
+  // allow_always's confirmation must say plainly that this is a persistent
+  // grant (the site stops prompting), never a one-shot allow. The user asked
+  // for this distinction explicitly on 2026-11-29.
+  const body = allowAlways
+    ? `你正在代替成员 ${peer} 做决定；该决定会立即生效并写入审计（actor=admin）。` +
+      '“总是允许此站点”是持久授权：该站点的同类请求以后不再弹出审批，直到在 Muse 中撤销这条允许规则。' +
+      '它不是一次性允许；只在确认该站点可信时使用。'
+    : `你正在代替成员 ${peer} 做决定；该决定会立即生效并写入审计（actor=admin）。` +
+      (decision === 'allow_once'
+        ? '“允许一次”只授予本次动作，不改变以后的审批。'
+        : '拒绝是安全侧操作；若上游已处理，会返回冲突。');
+  return {
+    title: `确认${label}这条 Muse 审批？`,
+    body,
+    danger: decision !== 'deny',
+    okText: `确认${label}`,
+  };
+}
+
 async function decideChatApproval(chatID, approvalID, decision) {
-  if (decision !== 'deny' && decision !== 'allow_once') return;
+  if (!['deny', 'allow_once', 'allow_always'].includes(decision)) return;
   if (museState.chatApprovalBusy[approvalID]) return;
   const job = chatThreadJobs().find((j) => j.chat_id === chatID);
   const a = job && (job.approvals || []).find((x) => x.approval_id === approvalID);
@@ -1201,14 +1238,8 @@ async function decideChatApproval(chatID, approvalID, decision) {
     await loadMuseChatThread();
     return;
   }
-  const label = decision === 'deny' ? '拒绝' : '允许一次';
-  const ok = await confirmAction({
-    title: `确认${label}这条 Muse 审批？`,
-    body: `你正在代替成员 ${museState.chatPeer} 做决定；该决定会立即生效并写入审计（actor=admin）。` +
-      (decision === 'allow_once' ? '“允许一次”只授予本次动作；长期授权（allow_always）不会出现在这里。' : '拒绝是安全侧操作；若上游已处理，会返回冲突。'),
-    danger: decision === 'allow_once',
-    okText: `确认${label}`,
-  });
+  const allowAlways = decision === 'allow_always';
+  const ok = await confirmAction(museApprovalDecisionConfirm(decision, museState.chatPeer));
   if (!ok) return;
   // The confirmation dialog is blocking; the approval may have expired while
   // it was open. Re-check before marking busy/sending.
@@ -1229,7 +1260,7 @@ async function decideChatApproval(chatID, approvalID, decision) {
     if (currentJob && idx >= 0) {
       currentJob.approvals[idx] = r.approval || { ...currentJob.approvals[idx], state: 'submitted', actionable: false, decision };
     }
-    toast('决策已提交（尚未确认为生效）', 'info', 6000);
+    toast(allowAlways ? '持久授权已提交（尚未确认为生效）' : '决策已提交（尚未确认为生效）', 'info', 6000);
   } catch (err) {
     const code = err.body?.code || err.message;
     museState.chatApprovalError[approvalID] = museChatCodeText(code);
@@ -1271,8 +1302,9 @@ export async function toggleApprovalAccessForCurrentPeer() {
   if (want) {
     const ok = await confirmAction({
       title: `允许在控制台代批 ${a.peer_id} 的 Muse 审批？`,
-      body: '该开关只影响 Muse 运行时审批卡片，不等于开通直接对话，也不授权 allow_always。' +
-        '开启后，你仍需逐条看到卡片并手动点拒绝/允许一次；每一条都会写入审计（actor=admin）。',
+      body: '该开关只影响 Muse 运行时审批卡片，不等于开通直接对话，也不会自动授予任何权限。' +
+        '开启后，你仍需逐条看到卡片并手动选择拒绝/允许一次/总是允许此站点；每条都会写入审计（actor=admin）。' +
+        '其中“总是允许此站点”是持久授权，需要你在确认弹窗里单独确认。',
       danger: true,
       okText: '开启代批',
     });
