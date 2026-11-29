@@ -1020,7 +1020,7 @@ export function museApprovalCardHTML(a, job) {
     <div class="mchat-approval-action">${esc(approvalActionText(a))}</div>
     <div class="mchat-approval-meta"><span>成员 / 账号</span><code>${esc(museState.chatPeer || '')} · ${esc((job && job.account_id) || '—')}</code></div>
     ${path}
-    <p class="mchat-approval-notice">你正在代替成员 <b>${esc(museState.chatPeer || '')}</b> 对其 Muse 账号中的审批做决定；该决定会立即生效，并写入审计（actor=admin，无法区分具体操作员）。</p>
+    <p class="mchat-approval-notice">你正在代替成员 <b>${esc(museState.chatPeer || '')}</b> 对其 Muse 账号中的审批做决定；提交后会写入审计（actor=admin，无法区分具体操作员），是否生效仍需 Muse 确认。</p>
     ${stateLine ? `<p class="mchat-approval-state ${stateLine.tone}">${esc(stateLine.text)}</p>` : ''}
     ${sessionBindingNote}
     ${frozenLine}
@@ -1210,11 +1210,15 @@ export function museApprovalDecisionConfirm(decision, peer) {
   // allow_always's confirmation must say plainly that this is a persistent
   // grant (the site stops prompting), never a one-shot allow. The user asked
   // for this distinction explicitly on 2026-11-29.
+  // A 2xx only means the decision was submitted; Muse still has to confirm
+  // it. Keep that distinction in every branch (the old copy claimed the
+  // decision took effect immediately).
+  const submitted = `你正在代替成员 ${peer} 做决定。确认后将提交决定并写入审计；是否生效仍需 Muse 确认。审计记录 actor=admin。`;
   const body = allowAlways
-    ? `你正在代替成员 ${peer} 做决定；该决定会立即生效并写入审计（actor=admin）。` +
+    ? submitted +
       '“总是允许此站点”是持久授权：该站点的同类请求以后不再弹出审批，直到在 Muse 中撤销这条允许规则。' +
       '它不是一次性允许；只在确认该站点可信时使用。'
-    : `你正在代替成员 ${peer} 做决定；该决定会立即生效并写入审计（actor=admin）。` +
+    : submitted +
       (decision === 'allow_once'
         ? '“允许一次”只授予本次动作，不改变以后的审批。'
         : '拒绝是安全侧操作；若上游已处理，会返回冲突。');

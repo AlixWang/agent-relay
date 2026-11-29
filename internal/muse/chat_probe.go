@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -117,19 +118,41 @@ type chatWriteNotifySession interface {
 	serviceCallNotify(ctx context.Context, service int, verb, path string, body []byte, onWrite func()) (*appResponse, error)
 }
 
+// chatProbeTransportError keeps the write-phase distinction the decision path
+// needs: writeStarted=false means no request frame reached the WebSocket (a
+// deadline expiry there is a clean, retryable expiry); writeStarted=true means
+// the POST may have reached upstream, so the outcome is unknown and must not
+// be reported as a confirmed expiry.
+type chatProbeTransportError struct {
+	err          error
+	writeStarted bool
+}
+
+func (e *chatProbeTransportError) Error() string { return e.err.Error() }
+func (e *chatProbeTransportError) Unwrap() error { return e.err }
+
 // probeDecideOnSessionNotify is probeDecideOnSession with a write-start hook.
 // onWrite is guaranteed to be called exactly once on every return path, so a
 // caller holding a lock for the final check can release it safely.
 func probeDecideOnSessionNotify(ctx context.Context, sess chatProbeSession, approvalID, decision, variant string, onWrite func()) (*ChatProbeResult, error) {
 	var once sync.Once
-	notify := func() {
+	var writeStarted atomic.Bool
+	release := func() {
 		once.Do(func() {
 			if onWrite != nil {
 				onWrite()
 			}
 		})
 	}
-	defer notify()
+	// The transport invokes this only once it has reached the WebSocket
+	// write (or, for a non-notify session, immediately before the call). The
+	// deferred release fires on every path, including validation and lock
+	// timeout, so the caller's job lock is always released.
+	markWriteStarted := func() {
+		writeStarted.Store(true)
+		release()
+	}
+	defer release()
 
 	approvalID = strings.TrimSpace(approvalID)
 	if !chatApprovalIDPattern.MatchString(approvalID) {
@@ -163,13 +186,13 @@ func probeDecideOnSessionNotify(ctx context.Context, sess chatProbeSession, appr
 	var resp *appResponse
 	var err error
 	if notifySess, ok := sess.(chatWriteNotifySession); ok {
-		resp, err = notifySess.serviceCallNotify(cctx, chatProbeService, http.MethodPost, path, body, notify)
+		resp, err = notifySess.serviceCallNotify(cctx, chatProbeService, http.MethodPost, path, body, markWriteStarted)
 	} else {
-		notify()
+		markWriteStarted()
 		resp, err = sess.serviceCall(cctx, chatProbeService, http.MethodPost, path, body)
 	}
 	if err != nil {
-		return nil, err
+		return nil, &chatProbeTransportError{err: err, writeStarted: writeStarted.Load()}
 	}
 	return &ChatProbeResult{
 		Service: chatProbeService, Status: resp.Status, Body: resp.Body,

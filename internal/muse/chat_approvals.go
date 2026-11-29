@@ -115,10 +115,16 @@ type chatApprovalRecord struct {
 	requestedAtMS int64
 	hasOptions    bool
 	offered       map[string]bool
-	grantPresent  bool
-	denyPresent   bool
-	grantOK       bool
-	denyOK        bool
+	// allowAlwaysScoped is true only when an offered allow_always option
+	// carried an explicit destination-domain scope label. The card label
+	// promises "always allow this site", so an option without that evidence
+	// (bare string, missing label, or another scope) must fail closed even
+	// though the outer kind is allow_always.
+	allowAlwaysScoped bool
+	grantPresent      bool
+	denyPresent       bool
+	grantOK           bool
+	denyOK            bool
 	// unusable marks an entry that cannot be a card (malformed JSON, missing
 	// or rejected approval_id). It is retained only so the session counter can
 	// treat it as a possible second pending approval; it is never displayed
@@ -246,8 +252,9 @@ func decodeChatApproval(raw json.RawMessage) (*chatApprovalRecord, error) {
 	rec.scope = approvalScopeFrom(m)
 	rec.view.ScopeKeys = sortedApprovalKeys(rec.scope.keys)
 
-	opts, hasOpts := parseApprovalDecisionOptions(m["decision_options"])
+	opts, allowAlwaysScoped, hasOpts := parseApprovalDecisionOptions(m["decision_options"])
 	rec.hasOptions = hasOpts
+	rec.allowAlwaysScoped = allowAlwaysScoped
 	for _, kind := range opts {
 		rec.offered[kind] = true
 	}
@@ -272,8 +279,11 @@ func (r *chatApprovalRecord) recompute() {
 	// The explicit product decision of 2026-11-29 10:54: expose the scoped
 	// persistent grant as well. This deliberately overturns the old D8 red
 	// line "the console never provides allow_always". It is still limited to
-	// what upstream actually offered: no option, no button.
-	r.view.AllowAlways = r.hasOptions && r.offered[ChatProbeDecisionAllowAlways]
+	// what upstream actually offered AND to an option whose label explicitly
+	// says the scope is the destination domain. A bare allow_always option
+	// (or one with a different scope) is not the grant the button text
+	// promises, so it stays unavailable (fail closed).
+	r.view.AllowAlways = r.hasOptions && r.offered[ChatProbeDecisionAllowAlways] && r.allowAlwaysScoped
 	r.view.Deny = r.hasOptions && r.offered["deny"] && r.view.TurnDenyEligible
 	// Only these three decision kinds may ever be sent. allow_session,
 	// allow_today and deny_always stay dropped even if upstream offers them.
@@ -285,7 +295,7 @@ func (r *chatApprovalRecord) recompute() {
 	if r.hasOptions && r.offered[ChatProbeDecisionAllowOnce] {
 		safe = append(safe, ChatProbeDecisionAllowOnce)
 	}
-	if r.hasOptions && r.offered[ChatProbeDecisionAllowAlways] {
+	if r.view.AllowAlways {
 		safe = append(safe, ChatProbeDecisionAllowAlways)
 	}
 	r.view.DecisionOptions = safe
@@ -318,6 +328,12 @@ func mergeChatApproval(dst, src *chatApprovalRecord) {
 		for k := range src.offered {
 			dst.offered[k] = true
 		}
+	}
+	// Scope evidence is additive: one source may carry the compact label
+	// while the other only has the bare pending strings. If no source
+	// carried a verified destination-domain label, AllowAlways stays false.
+	if src.allowAlwaysScoped {
+		dst.allowAlwaysScoped = true
 	}
 	if !dst.grantPresent && src.grantPresent {
 		dst.grantPresent, dst.grantOK = true, src.grantOK
@@ -429,15 +445,27 @@ func sortedApprovalKeys(keys map[string]bool) []string {
 	return out
 }
 
-func parseApprovalDecisionOptions(raw any) ([]string, bool) {
+// parseApprovalDecisionOptions normalises the two upstream shapes:
+//   - pending: []string of option kinds (no label metadata);
+//   - pending_approvals: []object {kind, label, label_text}.
+//
+// allow_always is special: the card says "always allow this site", but the
+// decide body deliberately sends no scope (the approval record carries it).
+// The only evidence that Muse will create a destination-domain grant is the
+// option's own label. Return allowAlwaysScoped=true only for the observed
+// {kind:"allow_always", label:{kind:"allow_always_scoped",
+// scope:"destination_domain"}} shape. A bare string, a missing label, or any
+// other scope is parsed but not treated as the scoped grant (fail closed).
+func parseApprovalDecisionOptions(raw any) ([]string, bool, bool) {
 	if raw == nil {
-		return nil, false
+		return nil, false, false
 	}
 	list, ok := raw.([]any)
 	if !ok {
-		return nil, false
+		return nil, false, false
 	}
 	seen := map[string]bool{}
+	allowAlwaysScoped := false
 	out := make([]string, 0, len(list))
 	for _, item := range list {
 		kind := ""
@@ -446,6 +474,9 @@ func parseApprovalDecisionOptions(raw any) ([]string, bool) {
 			kind = strings.ToLower(strings.TrimSpace(t))
 		case map[string]any:
 			kind = strings.ToLower(approvalString(t["kind"]))
+			if kind == ChatProbeDecisionAllowAlways && approvalOptionScopeVerified(t) {
+				allowAlwaysScoped = true
+			}
 		}
 		if kind == "" || seen[kind] {
 			continue
@@ -453,7 +484,21 @@ func parseApprovalDecisionOptions(raw any) ([]string, bool) {
 		seen[kind] = true
 		out = append(out, kind)
 	}
-	return out, true
+	return out, allowAlwaysScoped, true
+}
+
+// approvalOptionScopeVerified reports whether an allow_always option's label
+// explicitly promises a destination-domain scope. Both fields must match
+// exactly (case-insensitively, after trimming); a missing or malformed label
+// is not evidence and stays unverified.
+func approvalOptionScopeVerified(option map[string]any) bool {
+	label, ok := option["label"].(map[string]any)
+	if !ok {
+		return false
+	}
+	kind := strings.ToLower(approvalString(label["kind"]))
+	scope := strings.ToLower(approvalString(label["scope"]))
+	return kind == "allow_always_scoped" && scope == "destination_domain"
 }
 
 func approvalBoolField(m map[string]any, key string) (bool, bool) {
@@ -1278,6 +1323,9 @@ func (s *Service) DecideApproval(ctx context.Context, chatID, approvalID, decisi
 	}
 	accountID := account.ID
 
+	// The per-account/per-approval guard covers both the in-flight request and
+	// the submitted-awaiting-confirmation phase. It is removed on a non-2xx
+	// return, or by the confirmer after its 30s window / terminal card.
 	key := accountID + "\x00" + approvalID
 	s.approvalMu.Lock()
 	if s.approvalDeciding == nil {
@@ -1285,11 +1333,24 @@ func (s *Service) DecideApproval(ctx context.Context, chatID, approvalID, decisi
 	}
 	if s.approvalDeciding[key] {
 		s.approvalMu.Unlock()
+		// The entry covers both phases: a request still on the wire keeps the
+		// historical already_deciding code, while a 2xx whose confirmer has
+		// not finished yet means the card is read-only and a second decision
+		// must be rejected as a conflict before dispatch.
+		if v := job.approvalByID(approvalID); v != nil && v.State == chatApprovalStateSubmitted {
+			return nil, admissionErr(409, "approval_conflict", 0)
+		}
 		return nil, admissionErr(409, "already_deciding", 0)
 	}
 	s.approvalDeciding[key] = true
 	s.approvalMu.Unlock()
+	submitted := false
 	defer func() {
+		if submitted {
+			// The confirmer owns the entry from here; it deletes it when the
+			// 30s window (or an early terminal/cancel/revoke exit) ends.
+			return
+		}
 		s.approvalMu.Lock()
 		delete(s.approvalDeciding, key)
 		s.approvalMu.Unlock()
@@ -1434,7 +1495,19 @@ func (s *Service) DecideApproval(ctx context.Context, chatID, approvalID, decisi
 	// while the POST is in flight) must count as the agent continuing.
 	confirmerBase := job.LastSeq
 
-	res, derr := probeDecideOnSessionNotify(ctx, target.probe, approvalID, decision, ChatProbeVariantWithID, func() {
+	// Bound the transport write phase by the approval's own deadline. The
+	// sentinel writer acquires its write lock with LockContext and re-checks
+	// ctx after acquisition; passing a context whose deadline is the approval
+	// expiry therefore turns a lock wait that runs past that deadline into a
+	// no-write error instead of a late POST. The probe timeout remains the
+	// outer bound (WithTimeout on this context).
+	writeCtx := ctx
+	if rec.view.RequestExpiresAtMS > 0 {
+		var cancel context.CancelFunc
+		writeCtx, cancel = context.WithDeadline(ctx, time.UnixMilli(rec.view.RequestExpiresAtMS))
+		defer cancel()
+	}
+	res, derr := probeDecideOnSessionNotify(writeCtx, target.probe, approvalID, decision, ChatProbeVariantWithID, func() {
 		job.mu.Unlock()
 	})
 	result := "transport"
@@ -1452,6 +1525,16 @@ func (s *Service) DecideApproval(ctx context.Context, chatID, approvalID, decisi
 	}
 
 	if derr != nil {
+		// Expiry while waiting for the transport write lock means no frame
+		// ever reached the WebSocket: that is a definite approval_expired.
+		// If the write had started, the deadline may have expired before the
+		// response was observed; the outcome is unknown and must stay 502.
+		var te *chatProbeTransportError
+		if errors.As(derr, &te) && !te.writeStarted &&
+			errors.Is(derr, context.DeadlineExceeded) && approvalExpiredAt(&rec.view, s.now()) {
+			s.publishApprovalExpiredLocked(job, rec, assoc, reason)
+			return nil, admissionErr(409, "approval_expired", 0)
+		}
 		var ce *ChatAdmissionError
 		if errors.As(derr, &ce) {
 			return nil, ce
@@ -1472,6 +1555,11 @@ func (s *Service) DecideApproval(ctx context.Context, chatID, approvalID, decisi
 		view.Actionable = false
 		job.upsertApprovalView(view)
 		job.updateApprovalState(approvalID, chatApprovalStateSubmitted, decision, false, "")
+		// Keep the per-approval submission guard through confirmation. The
+		// old single-flight flag died with this request, which let a stale
+		// card submit a second decision (and start a second confirmer) after
+		// the first 2xx had already made the card read-only.
+		submitted = true
 		releaseGate()
 		s.startApprovalConfirmer(job, approvalID, decision, gen, confirmerBase)
 		return &ChatApprovalDecisionResult{
@@ -1553,13 +1641,25 @@ func (s *Service) startApprovalConfirmer(job *ChatJob, approvalID, decision stri
 	if approvalConfirmerStartHook != nil {
 		approvalConfirmerStartHook(job, baseSeq)
 	}
+	submissionKey := job.AccountID + "\x00" + approvalID
 	job.holdSessionForApproval()
 	s.approvalConfirms.Add(1)
 	go func() {
 		defer s.approvalConfirms.Done()
 		defer job.releaseSessionForApproval()
+		// The submission guard is released only when confirmation work is
+		// over (the 30s window, an early terminal/cancel/revoke exit, or the
+		// card reaching a final state). Until then a second decision is
+		// rejected locally instead of racing upstream.
+		defer s.finishApprovalSubmission(submissionKey)
 		s.confirmApprovalDecision(job, approvalID, decision, baseSeq, gen)
 	}()
+}
+
+func (s *Service) finishApprovalSubmission(key string) {
+	s.approvalMu.Lock()
+	delete(s.approvalDeciding, key)
+	s.approvalMu.Unlock()
 }
 
 // approvalGrantMatches reports whether the grant captured at admission is

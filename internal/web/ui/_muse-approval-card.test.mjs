@@ -50,6 +50,8 @@ assert(html.indexOf('data-approval-act="deny"') < html.indexOf('data-approval-ac
   'D8: deny is rendered before allow_once');
 assert(html.includes('autofocus'), 'D8: the deny button carries default focus');
 assert(html.includes('你正在代替成员 <b>alice</b>'), 'proxy notice names the member');
+assert(html.includes('是否生效仍需 Muse 确认'), 'card notice says submission still needs Muse confirmation');
+assert(!html.includes('立即生效'), 'card notice does not claim immediate effect');
 assert(html.includes('https://httpbin.org'), 'network origin is shown');
 assert(!html.includes('/post?'), 'path/query is never rendered');
 assert(!html.includes('POST httpbin.org'), 'free-text display is never rendered');
@@ -86,6 +88,15 @@ assert(alwaysConfirm.body.includes('持久授权'), 'allow_always confirm says p
 assert(alwaysConfirm.body.includes('以后不再弹出审批'), 'allow_always confirm says future prompts stop');
 assert(alwaysConfirm.body.includes('不是一次性允许'), 'allow_always confirm contrasts with allow_once');
 assert(alwaysConfirm.danger === true, 'allow_always confirmation is marked dangerous');
+for (const [name, confirm] of [
+  ['allow_always', alwaysConfirm],
+  ['allow_once', museApprovalDecisionConfirm('allow_once', 'alice')],
+  ['deny', museApprovalDecisionConfirm('deny', 'alice')],
+]) {
+  assert(confirm.body.includes('确认后将提交决定并写入审计；是否生效仍需 Muse 确认。'),
+    `${name} confirm says submission still needs Muse confirmation`);
+  assert(!confirm.body.includes('立即生效'), `${name} confirm does not claim immediate effect`);
+}
 const onceConfirm = museApprovalDecisionConfirm('allow_once', 'alice');
 assert(onceConfirm.body.includes('只授予本次动作'), 'allow_once confirm stays one-shot');
 assert(!onceConfirm.body.includes('持久授权'), 'allow_once confirm does not claim persistence');

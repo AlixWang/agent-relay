@@ -47,19 +47,25 @@ func (m *gatewayApprovalMock) handler(req musetest.Request) musetest.Response {
 	case req.Path == "/chat/stream":
 		return musetest.Response{Status: 200, Body: []byte(`{"ok":true}`), EndBody: true}
 	case req.Path == "/approvals" && req.Verb == "GET":
-		rec := map[string]any{
-			"approval_id": "ap_1", "status": "pending", "method": "POST",
-			"display": map[string]any{"label_text": "POST httpbin.org"},
-			"decision_options": []any{
-				map[string]any{"kind": "deny"}, map[string]any{"kind": "allow_once"}, map[string]any{"kind": "allow_always"},
-			},
-			"turn_grant_eligible": true, "turn_deny_eligible": true,
-			"session_scope_id": "sid_main", "thread_id": "sid_main",
-			"message_id": "user-11",
-			"scheme":     "https", "host": "httpbin.org", "port": 443, "path": "/post?x=1",
+		rec := func(id string) map[string]any {
+			return map[string]any{
+				"approval_id": id, "status": "pending", "method": "POST",
+				"display": map[string]any{"label_text": "POST httpbin.org"},
+				"decision_options": []any{
+					map[string]any{"kind": "deny"},
+					map[string]any{"kind": "allow_once"},
+					map[string]any{"kind": "allow_always", "label": map[string]any{
+						"kind": "allow_always_scoped", "scope": "destination_domain",
+					}},
+				},
+				"turn_grant_eligible": true, "turn_deny_eligible": true,
+				"session_scope_id": "sid_main", "thread_id": "sid_main",
+				"message_id": "user-11",
+				"scheme":     "https", "host": "httpbin.org", "port": 443, "path": "/post?x=1",
+			}
 		}
 		return body(map[string]any{"ok": true, "result": map[string]any{
-			"pending": []any{rec}, "pending_approvals": []any{}, "schema_version": 1,
+			"pending": []any{rec("ap_1"), rec("ap_2")}, "pending_approvals": []any{}, "schema_version": 1,
 		}})
 	case req.Verb == "POST" && len(req.Path) > len("/decide") && req.Path[len(req.Path)-len("/decide"):] == "/decide":
 		m.decideCalls.Add(1)
@@ -179,10 +185,21 @@ func TestMuseApprovalAccessAndDecisionFlow(t *testing.T) {
 	if appr == nil || appr["approval_id"] != "ap_1" || appr["association"] != "round" {
 		t.Fatalf("decide projection: %+v", out)
 	}
-	// allow_always is a first-class decision now: it must pass the same gates
-	// and reach the upstream decide call (the mock still lists it as pending,
-	// so the service re-admits it on the fresh list).
+	// Stale-list regression: the first 2xx made the card read-only, but a
+	// second tab still sees the mock's pending list. The per-approval guard
+	// must reject it locally, so no second upstream POST happens.
 	code, out = f.doAuth(t, "POST", "/admin/muse/chat/"+chatID+"/approvals/ap_1/decide",
+		map[string]any{"decision": "allow_always"}, admin)
+	if code != 409 || out["code"] != "approval_conflict" {
+		t.Fatalf("stale second decision: %d %+v", code, out)
+	}
+	if got := mock.decideCalls.Load(); got != 1 {
+		t.Fatalf("stale second decision reached upstream: calls = %d, want 1", got)
+	}
+	// allow_always is a first-class decision now: it must pass the same gates
+	// and reach the upstream decide call. Use an independent pending approval,
+	// because the guard for ap_1 is intentionally held until confirmation ends.
+	code, out = f.doAuth(t, "POST", "/admin/muse/chat/"+chatID+"/approvals/ap_2/decide",
 		map[string]any{"decision": "allow_always"}, admin)
 	if code != 200 || out["ok"] != true || out["state"] != "submitted" {
 		t.Fatalf("allow_always submitted: %d %+v", code, out)
@@ -195,8 +212,14 @@ func TestMuseApprovalAccessAndDecisionFlow(t *testing.T) {
 	if err != nil || len(rows) == 0 {
 		t.Fatalf("approval audit: %+v %v", rows, err)
 	}
-	if detail := rows[0].Detail; !containsAll(detail, "approval=ap_1", "result=2xx", "upstream_status=200") {
-		t.Fatalf("approval audit detail: %q", detail)
+	auditFound := false
+	for _, row := range rows {
+		if containsAll(row.Detail, "approval=ap_1", "result=2xx", "upstream_status=200") {
+			auditFound = true
+		}
+	}
+	if !auditFound {
+		t.Fatalf("approval audit detail: %+v", rows)
 	}
 
 	// Terminal job: no further decision may be accepted.
@@ -208,7 +231,7 @@ func TestMuseApprovalAccessAndDecisionFlow(t *testing.T) {
 	for time.Now().Before(deadline) {
 		code, out = f.doAuth(t, "POST", "/admin/muse/chat/"+chatID+"/approvals/ap_1/decide",
 			map[string]any{"decision": "deny"}, admin)
-		if code == 409 {
+		if code == 409 && out["code"] == "chat_not_active" {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
