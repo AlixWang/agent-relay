@@ -60,6 +60,7 @@
 | `muse_chat_per_peer_per_minute` | int | `6` | 每成员每分钟发送上限（1–6） |
 | `muse_chat_per_peer_per_hour` | int | `30` | 每成员每小时发送上限（1–30） |
 | `muse_chat_global_per_minute` | int | `30` | 全局每分钟发送上限（1–30） |
+| `muse_approval_orphan_notify` | bool | `true` | 终态且最后一次观察到 pending 审批时，额外写一条 `muse.chat.approval_orphaned` 提醒；`false` 只关闭该提醒，`muse.chat.timeout` 审计始终保留 |
 
 > v1.10.1 日志降噪：审计默认保留 30 天、Agent 日志默认保留 7 天。生产 `config.toml` 若显式设置过这两个键，默认值不会生效，升级时需同步改配置。升级后的首次 retention 会一次性清理历史 `muse.auto_wake` 成功行与全部 `peer.offline` 行（写一条 `retention.purged` 审计记录删行数），失败/带错误的 auto_wake 行保留；该清理由 settings 标记守卫，之后不再扫描全表。
 

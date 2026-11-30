@@ -7,6 +7,7 @@ package muse
 // per-job GET snapshot remains text-free.
 
 import (
+	"log"
 	"sort"
 	"strings"
 	"time"
@@ -39,6 +40,9 @@ type ChatThreadJob struct {
 	// retained after the job reaches a terminal state so the console can
 	// freeze the card instead of making it disappear.
 	Approvals []ChatApprovalView `json:"approvals"`
+	// ApprovalsObservedAtMS is the last successful approval-list read; zero
+	// means no read succeeded, which is distinct from an empty list.
+	ApprovalsObservedAtMS int64 `json:"approvals_observed_at_ms"`
 }
 
 // ChatThreadView is the page payload. retention_secs is the only history
@@ -66,9 +70,16 @@ func (s *Service) ChatThread(peerID, sessionID string) (*ChatThreadView, error) 
 	if peerID == "" {
 		return nil, admissionErr(400, "unknown_member", 0)
 	}
-	sessionID = strings.TrimSpace(sessionID)
-	if sessionID != "" && !chatSessionIDPattern.MatchString(sessionID) {
-		return nil, admissionErr(400, "invalid_session_id", 0)
+	var sessionErr *ChatAdmissionError
+	sessionID, sessionErr = normalizeExternalChatSessionID(sessionID)
+	if sessionErr != nil {
+		sessionClass := "invalid"
+		if sessionErr.Code == "reserved_session_id" {
+			sessionClass = "reserved_main"
+		}
+		log.Printf("muse chat: thread rejected peer=%s session=%s error_class=%s sent=no",
+			chatAuditValue(peerID), sessionClass, sessionErr.Code)
+		return nil, sessionErr
 	}
 	peer, err := s.st.GetPeer(peerID)
 	if err != nil {
@@ -100,7 +111,11 @@ func (s *Service) ChatThread(peerID, sessionID string) (*ChatThreadView, error) 
 	seen := map[string]bool{}
 	for _, job := range jobs {
 		view := job.threadView()
-		if view.Session != "" && !seen[view.Session] {
+		// "main" is a display label, never a side-chat id. A legacy job
+		// created before the reserved-word check must not keep offering a
+		// literal main option, while a real side chat (including one that has
+		// since reached a terminal timeout) stays listed for diagnosis.
+		if view.Session != "" && view.Session != chatReservedSessionID && !seen[view.Session] {
 			seen[view.Session] = true
 			out.Sessions = append(out.Sessions, view.Session)
 		}
@@ -129,7 +144,7 @@ func (j *ChatJob) threadView() ChatThreadJob {
 		Error: j.Err, Cancel: j.Cancel, BudgetSecs: int(j.Budget / time.Second),
 		UserSeq: j.UserSeq, SentAt: j.SentAt, ConfirmedAt: j.Confirm,
 		DeadlineAt: j.Deadline, CreatedAt: j.CreatedAt, UpdatedAt: j.Updated,
-		Approvals: j.approvalViewsLocked(),
+		Approvals: j.approvalViewsLocked(), ApprovalsObservedAtMS: j.approvalsObservedAtMS,
 	}
 	if v.Warnings == nil {
 		v.Warnings = []string{}

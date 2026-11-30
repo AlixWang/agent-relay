@@ -90,6 +90,12 @@ type ChatApprovalView struct {
 	StatusChanged     bool   `json:"status_changed,omitempty"`
 	AgentContinued    string `json:"agent_continued,omitempty"` // yes | no | unknown
 	Frozen            bool   `json:"frozen,omitempty"`
+	// LastObservedAtMS is the time of the most recent successful /approvals
+	// list read that returned this card. FirstActionableAtMS is the first time
+	// the console projected the card as decidable. Both are metadata only and
+	// drive the two-deadline UI plus the terminal orphan warning.
+	LastObservedAtMS    int64 `json:"last_observed_at_ms,omitempty"`
+	FirstActionableAtMS int64 `json:"first_actionable_at_ms,omitempty"`
 }
 
 // ChatApprovalDecisionResult is the safe response of one decision request.
@@ -804,6 +810,125 @@ func approvalScopeMayBeSession(sc chatApprovalScope, sid string) bool {
 // source of truth in that case.
 func approvalExpiredAt(v *ChatApprovalView, now time.Time) bool {
 	return v != nil && v.RequestExpiresAtMS > 0 && now.UnixMilli() >= v.RequestExpiresAtMS
+}
+
+// chatApprovalOrphanReport is the terminal classification used by the P0
+// warning. It deliberately separates "observed an empty list" from "never
+// observed successfully" and only calls a card an intervention candidate when
+// the last observation was pending, unexpired, associated with this job and
+// not already submitted locally. "Associated" means the card is bound either
+// at exact-round or at session level; a session-level card may be read-only in
+// the console and still require the operator to check the member's Muse UI.
+type chatApprovalOrphanReport struct {
+	Observed   string // never | empty | present
+	ObservedAt int64
+	Pending    int
+	Expired    int
+	Unbound    int
+	Submitted  int
+	Actionable int
+	Candidates []ChatApprovalView
+}
+
+func classifyApprovalOrphans(views []ChatApprovalView, observedAtMS, nowMS int64) chatApprovalOrphanReport {
+	rep := chatApprovalOrphanReport{ObservedAt: observedAtMS}
+	switch {
+	case observedAtMS <= 0:
+		rep.Observed = "never"
+	case len(views) == 0:
+		rep.Observed = "empty"
+	default:
+		rep.Observed = "present"
+	}
+	for i := range views {
+		v := &views[i]
+		if v.State != "" && v.State != chatApprovalStatePending {
+			if v.State == chatApprovalStateExpired {
+				rep.Expired++
+			} else {
+				rep.Submitted++
+			}
+			continue
+		}
+		if v.State == chatApprovalStateExpired || v.Status == chatApprovalStateExpired {
+			rep.Expired++
+			continue
+		}
+		if v.Status != "" && v.Status != chatApprovalStatePending {
+			rep.Submitted++
+			continue
+		}
+		rep.Pending++
+		if v.RequestExpiresAtMS <= 0 || nowMS >= v.RequestExpiresAtMS {
+			// A card without an absolute expiry is not a safe "still
+			// actionable" promise; treat it like expired for warning purposes.
+			rep.Expired++
+			continue
+		}
+		if v.Association != "round" && v.Association != "session" {
+			rep.Unbound++
+			continue
+		}
+		if v.Actionable {
+			rep.Actionable++
+		}
+		rep.Candidates = append(rep.Candidates, *v)
+	}
+	return rep
+}
+
+// maybeAuditApprovalOrphan writes at most one muse.chat.approval_orphaned row
+// for this job. It is called only after a terminal transition was won. The
+// wording is intentionally "last observed pending, upstream state unknown":
+// polling stops at the terminal transition, so claiming the card is still
+// waiting in Muse would overstate the evidence. Audit failure is logged and
+// counted, never returned: releasing the job must not depend on the warning.
+func (s *Service) maybeAuditApprovalOrphan(job *ChatJob, terminal string) {
+	if s == nil || job == nil || s.opts.DisableApprovalOrphanNotify {
+		return
+	}
+	job.mu.Lock()
+	if job.approvalOrphanWarned {
+		job.mu.Unlock()
+		return
+	}
+	job.approvalOrphanWarned = true
+	observedAtMS := job.approvalsObservedAtMS
+	views := append([]ChatApprovalView(nil), job.approvals...)
+	job.mu.Unlock()
+
+	nowMS := s.now().UnixMilli()
+	rep := classifyApprovalOrphans(views, observedAtMS, nowMS)
+	if len(rep.Candidates) == 0 {
+		return
+	}
+	ids := make([]string, 0, len(rep.Candidates))
+	assocs := make([]string, 0, len(rep.Candidates))
+	for i := range rep.Candidates {
+		if i >= 3 {
+			break
+		}
+		v := rep.Candidates[i]
+		ids = append(ids, chatAuditValue(v.ApprovalID))
+		assocs = append(assocs, chatAuditValue(v.Association))
+	}
+	first := rep.Candidates[0]
+	more := ""
+	if len(rep.Candidates) > len(ids) {
+		more = fmt.Sprintf("+%d", len(rep.Candidates)-len(ids))
+	}
+	detail := fmt.Sprintf("chat=%s account=%s peer=%s terminal=%s warning=last_observed_pending_upstream_unknown no_resend=1 observed=%s last_observed_at_ms=%d candidates=%d actionable=%d pending=%d expired=%d unbound=%d submitted=%d ids=%s%s associations=%s first_actionable_at_ms=%d request_expires_at_ms=%d",
+		chatAuditValue(job.ID), chatAuditValue(job.AccountID), chatAuditValue(job.PeerID),
+		chatAuditValue(terminal), rep.Observed, rep.ObservedAt, len(rep.Candidates), rep.Actionable,
+		rep.Pending, rep.Expired, rep.Unbound, rep.Submitted,
+		strings.Join(ids, ","), more, strings.Join(assocs, ","),
+		first.FirstActionableAtMS, first.RequestExpiresAtMS)
+	if err := s.st.AppendAudit("system", "muse.chat.approval_orphaned", truncate(detail, chatAuditDetail), s.now().Unix()); err != nil {
+		s.approvalOrphanFailures.Add(1)
+		log.Printf("muse chat: approval orphan warning failed chat=%s action=muse.chat.approval_orphaned: %v", job.ID, err)
+		return
+	}
+	s.approvalOrphanWarnings.Add(1)
 }
 
 func buildApprovalViews(records []chatApprovalRecord, job *ChatJob, now time.Time) []ChatApprovalView {
@@ -2184,8 +2309,20 @@ func (j *ChatJob) setApprovalsIfWaiting(views []ChatApprovalView) bool {
 	if j.Canceled || isChatTerminal(j.Status) || j.Status != ChatStatusWaiting {
 		return false
 	}
-	j.setApprovalsLocked(views)
+	observedAtMS := j.approvalNowMSLocked()
+	j.setApprovalsLocked(views, observedAtMS)
+	// Record the successful list read even when the list is empty. A zero
+	// timestamp therefore means "never successfully read", which the terminal
+	// warning and the console must not confuse with an observed empty list.
+	j.approvalsObservedAtMS = observedAtMS
 	return true
+}
+
+func (j *ChatJob) approvalNowMSLocked() int64 {
+	if j.nowFn != nil {
+		return j.nowFn().UnixMilli()
+	}
+	return time.Now().UnixMilli()
 }
 
 // approvalStateKeepsLocalHistory reports whether a card that vanished from the
@@ -2207,7 +2344,7 @@ func approvalStateKeepsLocalHistory(state string) bool {
 // needs a place to publish confirmed/unconfirmed. Pending and expired cards
 // that vanish upstream are dropped, and the merged snapshot is capped at
 // chatApprovalMaxItems.
-func (j *ChatJob) setApprovalsLocked(views []ChatApprovalView) {
+func (j *ChatJob) setApprovalsLocked(views []ChatApprovalView, observedAtMS int64) {
 	previous := make(map[string]ChatApprovalView, len(j.approvals))
 	for _, v := range j.approvals {
 		previous[v.ApprovalID] = v
@@ -2227,6 +2364,18 @@ func (j *ChatJob) setApprovalsLocked(views []ChatApprovalView) {
 		}
 		if v.DecisionOptions == nil {
 			v.DecisionOptions = []string{}
+		}
+		// Every card returned by a successful list read was observed now.
+		v.LastObservedAtMS = observedAtMS
+		if old, ok := previous[v.ApprovalID]; ok {
+			// First decidable time is monotonic across list refreshes, including
+			// refreshes that later lose eligibility.
+			if v.FirstActionableAtMS == 0 {
+				v.FirstActionableAtMS = old.FirstActionableAtMS
+			}
+		}
+		if v.FirstActionableAtMS == 0 && v.Actionable {
+			v.FirstActionableAtMS = observedAtMS
 		}
 		if old, ok := previous[v.ApprovalID]; ok && old.State != "" && old.State != chatApprovalStatePending {
 			v.State = old.State

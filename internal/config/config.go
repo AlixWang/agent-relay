@@ -125,6 +125,11 @@ type Config struct {
 	MuseChatPerPeerPerMinute  int  `toml:"muse_chat_per_peer_per_minute"`
 	MuseChatPerPeerPerHour    int  `toml:"muse_chat_per_peer_per_hour"`
 	MuseChatGlobalPerMinute   int  `toml:"muse_chat_global_per_minute"`
+	// MuseApprovalOrphanNotify controls the one-shot
+	// muse.chat.approval_orphaned row written when a job reaches a terminal
+	// state with a last-observed pending approval. The timeout audit is always
+	// written; this only turns the extra intervention warning off.
+	MuseApprovalOrphanNotify bool `toml:"muse_approval_orphan_notify"`
 
 	// Tiered Muse task nudge (warm-wake via direct-chat when a 1:1 task sits
 	// un-started/un-acked past muse_task_nudge_after_secs). Still gated by
@@ -190,6 +195,7 @@ func Default() *Config {
 		MuseChatPerPeerPerMinute:     6,
 		MuseChatPerPeerPerHour:       30,
 		MuseChatGlobalPerMinute:      30,
+		MuseApprovalOrphanNotify:     true,
 		MuseTaskNudgeEnabled:         true,
 		MuseTaskNudgeAfterSecs:       180,
 		MuseTaskNudgeCooldownSecs:    600,
@@ -240,7 +246,8 @@ func Load(path string) (*Config, error) {
 		"muse_chat_default_budget_secs": true, "muse_chat_max_budget_secs": true,
 		"muse_chat_poll_secs": true, "muse_chat_per_peer_per_minute": true,
 		"muse_chat_per_peer_per_hour": true, "muse_chat_global_per_minute": true,
-		"muse_task_nudge_enabled": true, "muse_task_nudge_after_secs": true,
+		"muse_approval_orphan_notify": true,
+		"muse_task_nudge_enabled":     true, "muse_task_nudge_after_secs": true,
 		"muse_task_nudge_cooldown_secs": true,
 		"mcp_gateway":                   true,
 	}

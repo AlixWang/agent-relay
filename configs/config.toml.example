@@ -131,6 +131,10 @@ muse_chat_poll_secs = 2               # 1-2; 2s +-200ms jitter in v1
 muse_chat_per_peer_per_minute = 6     # 1-6
 muse_chat_per_peer_per_hour = 30      # 1-30
 muse_chat_global_per_minute = 30      # 1-30
+# One-shot muse.chat.approval_orphaned warning when a job reaches a terminal
+# state with a last-observed pending approval. false disables only this extra
+# warning; the muse.chat.timeout audit is always written.
+muse_approval_orphan_notify = true
 
 # Tiered Muse task warm-wake nudge: when muse_direct_chat_enabled=true and a
 # 1:1 task sits un-started/un-acked past muse_task_nudge_after_secs, send a

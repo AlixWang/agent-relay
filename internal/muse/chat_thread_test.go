@@ -114,3 +114,49 @@ func TestChatThreadIncludesSideChatSessionsOnly(t *testing.T) {
 		t.Fatalf("session list: %+v", thread.Sessions)
 	}
 }
+
+// P2: a legacy job with the literal reserved word must not keep appearing as a
+// side-chat option, while a real side chat stays listed even after timeout.
+func TestThreadOmitsLiteralMainButKeepsVerifiedSideChat(t *testing.T) {
+	env := newChatTestEnv(t)
+	now := env.svc.now().Unix()
+	for _, j := range []*ChatJob{
+		{ID: "mc_main", AccountID: env.account.ID, PeerID: "alice", SessionID: "", Session: "main",
+			Text: "main text", Status: ChatStatusReplied, CreatedAt: now, Updated: now},
+		{ID: "mc_literal_main", AccountID: env.account.ID, PeerID: "alice", SessionID: "main", Session: "main",
+			Text: "failed literal main", Status: ChatStatusFailed, CreatedAt: now + 1, Updated: now + 1},
+		{ID: "mc_side", AccountID: env.account.ID, PeerID: "alice", SessionID: "s_real", Session: "s_real",
+			Text: "real side text", Status: ChatStatusTimeout, CreatedAt: now + 2, Updated: now + 2},
+	} {
+		env.svc.chatMu.Lock()
+		env.svc.chatJobs[j.ID] = j
+		env.svc.chatMu.Unlock()
+	}
+
+	thread, err := env.svc.ChatThread("alice", "")
+	if err != nil {
+		t.Fatalf("main thread: %v", err)
+	}
+	if len(thread.Jobs) != 1 || thread.Jobs[0].ChatID != "mc_main" {
+		t.Fatalf("literal main leaked into the main thread: %+v", thread.Jobs)
+	}
+	if len(thread.Sessions) != 1 || thread.Sessions[0] != "s_real" {
+		t.Fatalf("sessions must omit literal main and keep the timed-out real side chat: %+v", thread.Sessions)
+	}
+
+	side, err := env.svc.ChatThread("alice", "s_real")
+	if err != nil {
+		t.Fatalf("real side thread: %v", err)
+	}
+	if len(side.Jobs) != 1 || side.Jobs[0].ChatID != "mc_side" {
+		t.Fatalf("timed-out real side chat disappeared: %+v", side.Jobs)
+	}
+	if len(side.Sessions) != 1 || side.Sessions[0] != "s_real" {
+		t.Fatalf("timed-out real side chat vanished from sessions: %+v", side.Sessions)
+	}
+
+	if _, err := env.svc.ChatThread("alice", "main"); err == nil ||
+		approvalAdmission(t, err).Code != "reserved_session_id" {
+		t.Fatalf("literal main thread must be rejected, got %v", err)
+	}
+}

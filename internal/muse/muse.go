@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AlixWang/agent-relay/internal/store"
@@ -96,14 +97,17 @@ type Options struct {
 	// Direct chat (D1-D26). DirectChatEnabled is the deploy gate; the runtime
 	// kill switch and per-account consent are separate layers. The limits are
 	// hard-capped in New so a test/embedder cannot exceed the v1 design.
-	DirectChatEnabled   bool
-	ChatMaxConcurrent   int
-	ChatDefaultBudget   time.Duration
-	ChatMaxBudget       time.Duration
-	ChatPollInterval    time.Duration
-	ChatPerPeerPerMin   int
-	ChatPerPeerPerHour  int
-	ChatGlobalPerMinute int
+	DirectChatEnabled bool
+	ChatMaxConcurrent int
+	// DisableApprovalOrphanNotify turns off the one-shot
+	// muse.chat.approval_orphaned row. The timeout audit is unaffected.
+	DisableApprovalOrphanNotify bool
+	ChatDefaultBudget           time.Duration
+	ChatMaxBudget               time.Duration
+	ChatPollInterval            time.Duration
+	ChatPerPeerPerMin           int
+	ChatPerPeerPerHour          int
+	ChatGlobalPerMinute         int
 
 	// Tiered task warm-wake nudge.
 	TaskNudgeEnabled  bool
@@ -294,6 +298,12 @@ type Service struct {
 	// timing variables.
 	approvalConfirms sync.WaitGroup
 	approvalPolls    sync.WaitGroup
+
+	// P0 orphan-warning counters. They are intentionally process-local
+	// metrics: losing them on restart cannot hide a timeout audit, and no
+	// schema change is needed for an alarm.
+	approvalOrphanWarnings atomic.Int64
+	approvalOrphanFailures atomic.Int64
 
 	// chatOpen is nil in production (the Service is its own gateway). Unit
 	// tests replace it with a fake session so the orchestration state machine

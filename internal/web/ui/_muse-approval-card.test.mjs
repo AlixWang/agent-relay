@@ -16,6 +16,7 @@ const mod = await import(pathToFileURL(path.join(here, 'js', 'muse.js')).href);
 const {
   museState, museChatJobHTML, museChatApprovalsHTML, museApprovalCardHTML,
   museApprovalCountdown, museApprovalCardExpired, museApprovalDecisionConfirm,
+  museApprovalNearExpiry, isReservedChatSession, CHAT_RESERVED_SESSION_TEXT,
 } = mod;
 
 const assert = (cond, msg) => {
@@ -34,6 +35,8 @@ const base = {
   turn_grant_eligible: true, turn_deny_eligible: true,
   allow_once: true, allow_always: false, deny: true, actionable: true, association: 'round',
   request_expires_at_ms: 1_900_000_100_000,
+  last_observed_at_ms: 1_900_000_020_000,
+  first_actionable_at_ms: 1_900_000_020_000,
 };
 const job = {
   chat_id: 'mc_1', status: 'waiting', text: 'hi', reply: null,
@@ -57,6 +60,23 @@ assert(!html.includes('/post?'), 'path/query is never rendered');
 assert(!html.includes('POST httpbin.org'), 'free-text display is never rendered');
 assert(html.includes('data-approval-expires="1900000100000"'), 'approval expiry is a patchable placeholder');
 assert(!html.includes('1900000100000s'), 'expiry seconds do not enter the markup');
+
+// P0 dual deadlines: the relay job deadline and the Muse approval expiry are
+// shown side by side and remain independently patchable.
+assert(html.includes('中继可处理至'), 'card labels the relay process-until deadline');
+assert(html.includes('Muse 审批到期'), 'card labels the upstream Muse expiry');
+assert(html.includes('data-approval-relay-deadline="1900000100"'), 'relay deadline uses job.deadline_at');
+assert(html.indexOf('中继可处理至') < html.indexOf('Muse 审批到期'), 'relay deadline is shown first');
+assert(html.includes('data-approval-first-actionable="1900000020000"'),
+  'first decidable time is rendered once for the card');
+assert(html.includes('此审批自'), 'first decidable notice explains the start of the window');
+assert(html.includes('data-approval-near'), 'near-expiry reminder is a patchable placeholder');
+assert(museApprovalNearExpiry(1_900_000_000_000, 1_899_999_800) === true,
+  'five-minute boundary and below triggers the near-expiry reminder');
+assert(museApprovalNearExpiry(1_900_000_000_000, 1_899_999_000) === false,
+  'well before expiry does not trigger the reminder');
+assert(museApprovalNearExpiry(1_900_000_000_000, 1_900_000_100) === false,
+  'an already expired approval does not get a future reminder');
 assert(html.includes('scope 键（3）'), 'scope keys are collapsible');
 assert(html.includes('approval_id'), 'approval id is collapsible');
 
@@ -190,7 +210,11 @@ museState.chatApprovalBusy = {};
 // Terminal job freezes the card; it is kept, not deleted, and has no buttons.
 const frozenJob = { ...job, status: 'timeout', approvals: [{ ...base, frozen: true, actionable: false }] };
 const frozenHTML = museChatJobHTML(frozenJob);
-assert(frozenHTML.includes('对话已结束等待，审批仍在 Muse 待处理'), 'frozen copy');
+assert(frozenHTML.includes('中继已停止等待。上次查看时此审批待处理，请到成员 Muse 核对；不要连续重发。'),
+  'frozen copy says the last observation was pending and upstream state is unknown');
+assert(!frozenHTML.includes('审批仍在 Muse 待处理'),
+  'frozen copy never asserts the approval is still pending in Muse');
+assert(frozenHTML.includes('最后一次成功观察'), 'frozen card shows the last successful observation time');
 assert(!frozenHTML.includes('data-approval-act'), 'frozen card has no decision buttons');
 
 // 2xx-only language: submitted must not claim the decision took effect.
@@ -215,5 +239,15 @@ assert(museApprovalCardExpired({ request_expires_at_ms: 0 }) === false,
 const staleExpired = museApprovalCardHTML({ ...base, approval_id: 'ap_live_exp', request_expires_at_ms: 1_899_999_000_000 }, job);
 assert(staleExpired.includes('data-approval-act="deny"'),
   'server eligibility is authoritative in rendered markup (live tick disables it)');
+
+// P2 reserved word: only the exact literal is reserved; a real side chat with
+// different casing must still be allowed, and the shared copy is the one the
+// dropdown, manual input and send path all show.
+assert(isReservedChatSession('main') === true, 'literal main is reserved');
+assert(isReservedChatSession(' main ') === true, 'trimmed literal main is reserved');
+assert(isReservedChatSession('Main') === false, 'only the exact literal is reserved');
+assert(isReservedChatSession('s_main') === false, 'a real side chat id is not reserved');
+assert(CHAT_RESERVED_SESSION_TEXT.includes('主聊天请选择主聊天项') &&
+  CHAT_RESERVED_SESSION_TEXT.includes('side chat 请填实际 ID'), 'reserved copy is shared');
 
 console.log('ok muse approval card');
