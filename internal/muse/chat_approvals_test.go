@@ -929,6 +929,7 @@ func waitApprovalWorkers(t *testing.T, svc *Service) {
 	go func() {
 		svc.approvalPolls.Wait()
 		svc.approvalConfirms.Wait()
+		svc.approvalOrphanAudits.Wait()
 		close(done)
 	}()
 	select {
@@ -2907,10 +2908,17 @@ func TestChatApprovalReadDoesNotPublishStaleGrantAfterRegrant(t *testing.T) {
 func TestTimeoutEmitsOrphanWarningOnce(t *testing.T) {
 	env := newChatTestEnv(t)
 	env.enableApprovalAccess(t)
+	// The worker reads the service clock from another goroutine. Use an atomic
+	// clock here instead of writing the plain testEnv.clock while it runs; the
+	// Codex review correctly flagged the previous version as a data race even
+	// though -race did not always schedule it.
+	var testClock atomic.Int64
+	testClock.Store(env.clock)
+	env.svc.now = func() time.Time { return time.Unix(testClock.Load(), 0) }
 	view, _, _, _ := startApprovalRig(t, env, 200, false)
 	waitApprovalView(t, env.svc, view.ChatID, "ap_1")
 
-	env.clock += 40 // past the 30s test budget
+	testClock.Add(40) // past the 30s test budget
 	got := waitChatStatus(t, env.svc, view.ChatID, ChatStatusTimeout)
 	if got.ApprovalsObservedAtMS == 0 {
 		t.Fatalf("timeout snapshot lost the successful observation time: %+v", got)
@@ -2934,6 +2942,10 @@ func TestTimeoutEmitsOrphanWarningOnce(t *testing.T) {
 	}
 	if strings.Contains(detail, "still_pending") {
 		t.Fatalf("orphan audit claims the upstream is still pending: %q", detail)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for env.svc.approvalOrphanWarnings.Load() != 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
 	}
 	if env.svc.approvalOrphanWarnings.Load() != 1 {
 		t.Fatalf("orphan warning metric=%d, want 1", env.svc.approvalOrphanWarnings.Load())
@@ -3146,5 +3158,509 @@ func TestOrphanWarningFailureCountsWithoutBlocking(t *testing.T) {
 	}
 	if env.svc.approvalOrphanWarnings.Load() != 0 {
 		t.Fatalf("success metric=%d, want 0", env.svc.approvalOrphanWarnings.Load())
+	}
+}
+
+// --- Codex PR #41 review fixes (2026-11-30) -------------------------------
+
+type blockingAuditStore struct {
+	store.Store
+	action  string
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *blockingAuditStore) AppendAudit(actor, action, detail string, ts int64) error {
+	if action == s.action {
+		s.once.Do(func() { close(s.entered) })
+		<-s.release
+	}
+	return s.Store.AppendAudit(actor, action, detail, ts)
+}
+
+func waitApprovalOrphanAudits(t *testing.T, svc *Service) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		svc.approvalOrphanAudits.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("orphan audit goroutines did not stop")
+	}
+}
+
+// High 2: an HTTP 200 only counts as a successful empty list when the body
+// actually carries a recognizable list array. Failure envelopes, empty
+// objects and pending:null must be parse errors, not "nothing is pending".
+func TestParseApprovalsRequiresListEvidence(t *testing.T) {
+	for _, body := range []string{
+		`{"ok":false}`,
+		`{"ok":false,"result":{"pending":[]}}`,
+		`{}`,
+		`{"ok":true,"result":{}}`,
+		`{"pending":null}`,
+		`{"pending":{}}`,
+	} {
+		if _, err := parseChatApprovals([]byte(body)); err == nil {
+			t.Fatalf("body %s parsed as a successful empty list", body)
+		}
+	}
+	for _, body := range []string{
+		`{"pending":[]}`,
+		`{"ok":true,"result":{"pending":[]}}`,
+		`{"ok":true,"result":{"pending_approvals":[]}}`,
+	} {
+		records, err := parseChatApprovals([]byte(body))
+		if err != nil {
+			t.Fatalf("valid empty list %s rejected: %v", body, err)
+		}
+		if len(records) != 0 {
+			t.Fatalf("valid empty list %s returned %d records", body, len(records))
+		}
+	}
+}
+
+// High 2: a malformed 200 must not delete the previously published card or
+// advance the observation timestamp. If it did, the next timeout would have
+// zero candidates and print no orphan warning.
+func TestInvalidApproval200KeepsSnapshotAndObservation(t *testing.T) {
+	env := newChatTestEnv(t)
+	env.enableApprovalAccess(t)
+	oldEvery, oldTimeout := chatApprovalPollInterval, chatApprovalPollTimeout
+	chatApprovalPollInterval, chatApprovalPollTimeout = 20*time.Millisecond, 200*time.Millisecond
+	t.Cleanup(func() {
+		waitApprovalWorkers(t, env.svc)
+		chatApprovalPollInterval, chatApprovalPollTimeout = oldEvery, oldTimeout
+	})
+
+	var failed atomic.Int32
+	sess := &fakeChatSession{resolvedSID: "sid_main"}
+	sess.historyFn = func(call, _ int, _ int64) (*chatHistoryResponse, error) {
+		if call == 1 {
+			return &chatHistoryResponse{ChatEvents: []chatEvent{chatAssistantEvent(10, "old", "completed")}}, nil
+		}
+		return &chatHistoryResponse{ChatEvents: []chatEvent{
+			chatAssistantEvent(10, "old", "completed"), chatUserEvent(11, "hello muse"),
+		}}, nil
+	}
+	sess.serviceFn = func(_ int, verb, path string, _ []byte) (*appResponse, error) {
+		if verb == http.MethodGet && path == "/approvals" {
+			n := failed.Load()
+			if n > 0 {
+				switch n {
+				case 1:
+					return &appResponse{Status: 200, Body: []byte(`{"ok":false}`), EndBody: true}, nil
+				case 2:
+					return &appResponse{Status: 200, Body: []byte(`{}`), EndBody: true}, nil
+				default:
+					return &appResponse{Status: 200, Body: []byte(`{"pending":null}`), EndBody: true}, nil
+				}
+			}
+			rec := approvalRecord("ap_1")
+			rec["requested_at_ms"] = float64(testApprovalNow().UnixMilli())
+			return &appResponse{Status: 200, Body: approvalsBody(rec), EndBody: true}, nil
+		}
+		return &appResponse{Status: 200, Body: []byte(`{}`), EndBody: true}, nil
+	}
+	view := env.start(t, &fakeChatGateway{sessions: []*fakeChatSession{sess}}, ChatStartRequest{})
+	waitChatStatus(t, env.svc, view.ChatID, ChatStatusWaiting)
+	waitApprovalView(t, env.svc, view.ChatID, "ap_1")
+	t.Cleanup(func() {
+		_, _ = env.svc.CancelChat(context.Background(), view.ChatID, "admin")
+		waitChatDone(t, env.svc, view.ChatID)
+	})
+	before, err := env.svc.GetChat(view.ChatID)
+	if err != nil || before.ApprovalsObservedAtMS == 0 {
+		t.Fatalf("initial observation: %+v (%v)", before, err)
+	}
+	observedAt := before.ApprovalsObservedAtMS
+
+	sess.mu.Lock()
+	baseCalls := len(sess.serviceCalls)
+	sess.mu.Unlock()
+	failed.Store(1)
+	waitApprovalServiceCalls(t, sess, baseCalls+3)
+
+	got, err := env.svc.GetChat(view.ChatID)
+	if err != nil {
+		t.Fatalf("get after malformed 200s: %v", err)
+	}
+	if len(got.Approvals) != 1 || got.Approvals[0].ApprovalID != "ap_1" {
+		t.Fatalf("malformed 200 wiped the published card: %+v", got.Approvals)
+	}
+	if got.ApprovalsObservedAtMS != observedAt {
+		t.Fatalf("malformed 200 advanced the observation time: got=%d want=%d",
+			got.ApprovalsObservedAtMS, observedAt)
+	}
+}
+
+// High 1: the decide frame is already on the wire. A terminal transition that
+// wins before the response must not classify the card as "never submitted".
+func TestDispatchedDecisionNotReportedAsOrphan(t *testing.T) {
+	env := newChatTestEnv(t)
+	env.enableApprovalAccess(t)
+	view, sess, _, _ := startApprovalRig(t, env, 200, false)
+	waitApprovalView(t, env.svc, view.ChatID, "ap_1")
+
+	frameWritten := make(chan struct{})
+	releaseResponse := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseResponse) }) }
+	t.Cleanup(release)
+	sess.mu.Lock()
+	sess.notifyFn = func(_ context.Context, _ int, _, _ string, _ []byte, onWrite func()) (*appResponse, error) {
+		if onWrite != nil {
+			onWrite()
+		}
+		close(frameWritten)
+		<-releaseResponse
+		return &appResponse{Status: 200, Body: []byte(`{}`), EndBody: true}, nil
+	}
+	sess.mu.Unlock()
+
+	decideDone := make(chan error, 1)
+	go func() {
+		_, err := env.svc.DecideApproval(context.Background(), view.ChatID, "ap_1", "deny")
+		decideDone <- err
+	}()
+	select {
+	case <-frameWritten:
+	case <-time.After(3 * time.Second):
+		t.Fatal("decide frame was never written")
+	}
+
+	// The marker is recorded under job.mu before the write lock is released.
+	got, err := env.svc.GetChat(view.ChatID)
+	if err != nil {
+		t.Fatalf("get after frame write: %v", err)
+	}
+	var card *ChatApprovalView
+	for i := range got.Approvals {
+		if got.Approvals[i].ApprovalID == "ap_1" {
+			card = &got.Approvals[i]
+		}
+	}
+	if card == nil || !card.SubmissionDispatched {
+		t.Fatalf("in-flight card not marked before job.mu release: %+v", got.Approvals)
+	}
+	if card.Actionable {
+		t.Fatalf("in-flight card must be read-only: %+v", card)
+	}
+
+	// Cancel wins the terminal transition while the response is still pending.
+	if _, err := env.svc.CancelChat(context.Background(), view.ChatID, "admin"); err != nil {
+		t.Fatalf("cancel: %v", err)
+	}
+	waitChatDone(t, env.svc, view.ChatID)
+	release()
+	select {
+	case err := <-decideDone:
+		if err != nil {
+			t.Fatalf("decide after terminal: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("decide did not return after the blocked response was released")
+	}
+	waitApprovalOrphanAudits(t, env.svc)
+	rows, err := env.st.ListAudit("", "muse.chat.approval_orphaned", 0, 10)
+	if err != nil {
+		t.Fatalf("list orphan audit: %v", err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("dispatched decision was reported as an orphan: %+v", rows)
+	}
+}
+
+// High 4: a blocked orphan audit must not hold the lease or job.done, and the
+// classification must stay at the terminal transition even if the clock moves
+// while SQLite is busy.
+func TestOrphanAuditDoesNotBlockLeaseRelease(t *testing.T) {
+	env := newChatTestEnv(t)
+	env.enableApprovalAccess(t)
+
+	sess := &fakeChatSession{resolvedSID: "sid_main"}
+	sess.historyFn = func(call, _ int, _ int64) (*chatHistoryResponse, error) {
+		if call == 1 {
+			return &chatHistoryResponse{ChatEvents: []chatEvent{chatAssistantEvent(10, "old", "completed")}}, nil
+		}
+		return &chatHistoryResponse{ChatEvents: []chatEvent{
+			chatAssistantEvent(10, "old", "completed"), chatUserEvent(11, "hello muse"),
+		}}, nil
+	}
+	sess.serviceFn = func(_ int, verb, path string, _ []byte) (*appResponse, error) {
+		if verb == http.MethodGet && path == "/approvals" {
+			rec := approvalRecord("ap_1")
+			rec["requested_at_ms"] = float64(env.svc.now().UnixMilli())
+			return &appResponse{Status: 200, Body: approvalsBody(rec), EndBody: true}, nil
+		}
+		return &appResponse{Status: 200, Body: []byte(`{}`), EndBody: true}, nil
+	}
+	gw := &fakeChatGateway{factory: func(int) *fakeChatSession { return sess }}
+	env.svc.chatOpen = gw
+	// The worker reads the service clock from another goroutine. Use an atomic
+	// clock for this test instead of mutating testEnv.clock after the worker
+	// started, so the new regression case cannot add a race.
+	var testClock atomic.Int64
+	testClock.Store(env.clock)
+	env.svc.now = func() time.Time { return time.Unix(testClock.Load(), 0) }
+	view, err := env.svc.StartChat(context.Background(), ChatStartRequest{PeerID: "alice", Text: "hello muse"})
+	if err != nil {
+		t.Fatalf("StartChat: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = env.svc.CancelChat(context.Background(), view.ChatID, "admin")
+		waitChatDone(t, env.svc, view.ChatID)
+	})
+	waitChatStatus(t, env.svc, view.ChatID, ChatStatusWaiting)
+	waitApprovalView(t, env.svc, view.ChatID, "ap_1")
+
+	slow := &blockingAuditStore{
+		Store: env.st, action: "muse.chat.approval_orphaned",
+		entered: make(chan struct{}), release: make(chan struct{}),
+	}
+	env.svc.st = slow
+
+	// Advance the worker's clock past the 30s budget (the waiting loop reads
+	// the service clock each iteration and compares it with its deadline).
+	testClock.Add(40)
+	waitChatStatus(t, env.svc, view.ChatID, ChatStatusTimeout)
+	waitChatDone(t, env.svc, view.ChatID)
+
+	select {
+	case <-slow.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("orphan audit never started")
+	}
+	if env.svc.chatLeaseActive(env.account.ID) {
+		t.Fatal("lease retained while the orphan audit is blocked")
+	}
+
+	// The member can start the next chat while the orphan write is still stuck.
+	next, err := env.svc.StartChat(context.Background(), ChatStartRequest{PeerID: "alice", Text: "next"})
+	if err != nil {
+		t.Fatalf("new chat blocked by orphan audit: %v", err)
+	}
+	if _, err := env.svc.CancelChat(context.Background(), next.ChatID, "admin"); err != nil {
+		t.Fatalf("cancel next chat: %v", err)
+	}
+	waitChatDone(t, env.svc, next.ChatID)
+
+	// Move the clock well past the card's expiry while the write is blocked.
+	// The captured classification must still report the candidate that existed
+	// at the terminal transition.
+	testClock.Add(3600)
+	close(slow.release)
+	rows := waitChatAudit(t, env.st, "muse.chat.approval_orphaned", 1)
+	if len(rows) != 1 {
+		t.Fatalf("orphan rows=%d, want 1", len(rows))
+	}
+	if !strings.Contains(rows[0].Detail, "candidates=1") || !strings.Contains(rows[0].Detail, "expired=0") {
+		t.Fatalf("classification was not frozen at the terminal transition: %q", rows[0].Detail)
+	}
+	waitApprovalOrphanAudits(t, env.svc)
+}
+
+// Medium 5: finish must report the outcome it actually committed. A timeout
+// that loses to an already-set Canceled flag is written as cancelled, and the
+// audit must not claim terminal=timeout.
+func TestFinishReportsActualOutcome(t *testing.T) {
+	job := &ChatJob{ID: "mc_finish", Status: ChatStatusWaiting, Canceled: true, Cancel: "sent"}
+	applied, ok := job.finish(chatOutcome{Status: ChatStatusTimeout}, 123)
+	if !ok {
+		t.Fatal("finish refused the first terminal transition")
+	}
+	if applied.Status != ChatStatusCancelled || job.Status != ChatStatusCancelled {
+		t.Fatalf("committed status got=%q job=%q, want cancelled", applied.Status, job.Status)
+	}
+	if applied.Cancel != "sent" {
+		t.Fatalf("committed cancel=%q, want sent", applied.Cancel)
+	}
+	if applied.Error == nil || applied.Error.Code != "muse_cancelled" {
+		t.Fatalf("committed error=%+v, want muse_cancelled", applied.Error)
+	}
+	if second, ok := job.finish(chatOutcome{Status: ChatStatusTimeout}, 124); ok || second.Status != "" {
+		t.Fatalf("second finish won: %+v", second)
+	}
+}
+
+// Medium 6: the single-card 2xx update must preserve the observation history
+// recorded by the list poll.
+func TestApprovalDecisionKeepsObservationTimes(t *testing.T) {
+	env := newChatTestEnv(t)
+	env.enableApprovalAccess(t)
+	view, _, _, _ := startApprovalRig(t, env, 200, false)
+	before := waitApprovalView(t, env.svc, view.ChatID, "ap_1")
+	if before.FirstActionableAtMS == 0 || before.LastObservedAtMS == 0 {
+		t.Fatalf("initial observation times missing: %+v", before)
+	}
+	if _, err := env.svc.DecideApproval(context.Background(), view.ChatID, "ap_1", "deny"); err != nil {
+		t.Fatalf("decide: %v", err)
+	}
+	after := waitApprovalView(t, env.svc, view.ChatID, "ap_1")
+	if after.State != chatApprovalStateSubmitted {
+		t.Fatalf("state=%q, want submitted", after.State)
+	}
+	if after.FirstActionableAtMS != before.FirstActionableAtMS {
+		t.Fatalf("2xx update lost first_actionable_at_ms: got=%d want=%d",
+			after.FirstActionableAtMS, before.FirstActionableAtMS)
+	}
+	if after.LastObservedAtMS != before.LastObservedAtMS {
+		t.Fatalf("2xx update lost last_observed_at_ms: got=%d want=%d",
+			after.LastObservedAtMS, before.LastObservedAtMS)
+	}
+}
+
+// Medium 6: first_actionable_at_ms must be computed from the final published
+// state, after a stale local read-only state has been merged back in.
+func TestSetApprovalsFirstActionableUsesFinalState(t *testing.T) {
+	now := int64(1_900_000_000_000)
+	job := &ChatJob{approvals: []ChatApprovalView{{
+		ApprovalID: "ap_1", Status: "pending", State: "unknown", Actionable: false,
+	}}}
+	job.setApprovalsLocked([]ChatApprovalView{{
+		ApprovalID: "ap_1", Status: "pending", State: "pending", Actionable: true, AllowOnce: true,
+	}}, now)
+	if len(job.approvals) != 1 {
+		t.Fatalf("got %d approvals", len(job.approvals))
+	}
+	got := job.approvals[0]
+	if got.State != "unknown" || got.Actionable {
+		t.Fatalf("local state was not merged before publication: %+v", got)
+	}
+	if got.FirstActionableAtMS != 0 {
+		t.Fatalf("recorded first_actionable for a card that was never decidable: %+v", got)
+	}
+	if got.LastObservedAtMS != now {
+		t.Fatalf("last_observed_at_ms=%d, want %d", got.LastObservedAtMS, now)
+	}
+
+	// A genuinely decidable first observation records the time.
+	job = &ChatJob{}
+	job.setApprovalsLocked([]ChatApprovalView{{
+		ApprovalID: "ap_2", Status: "pending", State: "pending", Actionable: true, AllowOnce: true,
+	}}, now+5)
+	if job.approvals[0].FirstActionableAtMS != now+5 {
+		t.Fatalf("first_actionable_at_ms=%d, want %d", job.approvals[0].FirstActionableAtMS, now+5)
+	}
+
+	// upsertApprovalViewLocked (2xx / dispatch-time expiry) keeps both times.
+	job.upsertApprovalView(ChatApprovalView{ApprovalID: "ap_2", Status: "pending", State: "pending"})
+	if job.approvals[0].FirstActionableAtMS != now+5 || job.approvals[0].LastObservedAtMS != now+5 {
+		t.Fatalf("single-card update lost observation history: %+v", job.approvals[0])
+	}
+}
+
+// Medium 7: the classifier needs explicit pending evidence and prior
+// observation; weak same-session cards go to their own review list instead of
+// this round's candidate list.
+func TestOrphanClassifierRequiresExplicitPendingEvidence(t *testing.T) {
+	now := int64(1_900_000_000_000)
+	future := now + int64(time.Hour/time.Millisecond)
+	views := []ChatApprovalView{
+		{ApprovalID: "ap_empty_status", Status: "", State: "pending", Association: "round", Actionable: true, RequestExpiresAtMS: future},
+		{ApprovalID: "ap_empty_state", Status: "pending", State: "", Association: "round", Actionable: true, RequestExpiresAtMS: future},
+		{ApprovalID: "ap_unknown", Status: "pending", State: "unknown", Association: "round", Actionable: true, RequestExpiresAtMS: future},
+		{ApprovalID: "ap_round", Status: "pending", State: "pending", Association: "round", Actionable: true, RequestExpiresAtMS: future},
+		{ApprovalID: "ap_msg", Status: "pending", State: "pending", Association: "session", AssociationReason: "message_mismatch", RequestExpiresAtMS: future},
+		{ApprovalID: "ap_tool", Status: "pending", State: "pending", Association: "session", AssociationReason: "tool_call_mismatch", RequestExpiresAtMS: future},
+		{ApprovalID: "ap_session", Status: "pending", State: "pending", Association: "session", AssociationReason: "session_only", RequestExpiresAtMS: future},
+	}
+	rep := classifyApprovalOrphans(views, now, now)
+	if len(rep.Candidates) != 1 || rep.Candidates[0].ApprovalID != "ap_round" {
+		t.Fatalf("candidates=%+v, want only ap_round", rep.Candidates)
+	}
+	if len(rep.SessionReview) != 3 {
+		t.Fatalf("session review=%+v, want 3 weak session cards", rep.SessionReview)
+	}
+	if rep.Unknown != 3 {
+		t.Fatalf("unknown=%d, want 3", rep.Unknown)
+	}
+	if rep.Pending != 4 {
+		t.Fatalf("pending=%d, want 4 explicit pending cards", rep.Pending)
+	}
+
+	// A card from a gated session_single_pending binding is this round's
+	// candidate; the audit must still distinguish it from a weak session card.
+	rep = classifyApprovalOrphans([]ChatApprovalView{{
+		ApprovalID: "ap_gated", Status: "pending", State: "pending",
+		Association: "session", AssociationReason: chatApprovalReasonSessionSinglePending,
+		Actionable: true, RequestExpiresAtMS: future,
+	}}, now, now)
+	if len(rep.Candidates) != 1 || len(rep.SessionReview) != 0 {
+		t.Fatalf("gated session candidate misclassified: %+v", rep)
+	}
+
+	// Never observed successfully: no candidates even if a card is pending.
+	rep = classifyApprovalOrphans(views, 0, now)
+	if len(rep.Candidates) != 0 || len(rep.SessionReview) != 0 {
+		t.Fatalf("never-observed job still produced candidates: %+v", rep)
+	}
+	if rep.Observed != "never" {
+		t.Fatalf("observed=%q, want never", rep.Observed)
+	}
+
+	// The audit detail must keep the two groups apart.
+	env := newChatTestEnv(t)
+	job := &ChatJob{
+		ID: "mc_classify", AccountID: env.account.ID, PeerID: "alice",
+		Status: ChatStatusTimeout, approvalsObservedAtMS: now, approvals: views,
+	}
+	env.svc.maybeAuditApprovalOrphan(job, ChatStatusTimeout)
+	rows := waitChatAudit(t, env.st, "muse.chat.approval_orphaned", 1)
+	detail := rows[0].Detail
+	for _, want := range []string{
+		"candidates=1", "same_session_review=3", "ids=ap_round",
+		"review_ids=ap_msg,ap_tool,ap_session", "unknown=3",
+	} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("audit detail missing %q: %q", want, detail)
+		}
+	}
+}
+
+// Medium 7: the warning must state how much of the capped UI projection it
+// examined, so an operator can tell complete coverage from a capped scan.
+func TestOrphanAuditReportsProjectionCoverage(t *testing.T) {
+	env := newChatTestEnv(t)
+	now := env.svc.now()
+	future := now.Add(time.Hour).UnixMilli()
+	one := []ChatApprovalView{{
+		ApprovalID: "ap_1", Status: "pending", State: "pending",
+		Association: "round", Actionable: true, RequestExpiresAtMS: future,
+	}}
+	job := &ChatJob{
+		ID: "mc_coverage_complete", AccountID: env.account.ID, PeerID: "alice",
+		Status: ChatStatusTimeout, approvalsObservedAtMS: now.UnixMilli(), approvals: one,
+	}
+	env.svc.maybeAuditApprovalOrphan(job, ChatStatusTimeout)
+	rows := waitChatAudit(t, env.st, "muse.chat.approval_orphaned", 1)
+	if !strings.Contains(rows[0].Detail, "coverage=complete") {
+		t.Fatalf("complete coverage not stated: %q", rows[0].Detail)
+	}
+
+	many := make([]ChatApprovalView, 0, chatApprovalMaxItems)
+	for i := 0; i < chatApprovalMaxItems; i++ {
+		many = append(many, ChatApprovalView{
+			ApprovalID: fmt.Sprintf("ap_%03d", i), Status: "pending", State: "pending",
+			Association: "round", Actionable: true, RequestExpiresAtMS: future,
+		})
+	}
+	capped := &ChatJob{
+		ID: "mc_coverage_capped", AccountID: env.account.ID, PeerID: "alice",
+		Status: ChatStatusTimeout, approvalsObservedAtMS: now.UnixMilli(), approvals: many,
+	}
+	env.svc.maybeAuditApprovalOrphan(capped, ChatStatusTimeout)
+	rows = waitChatAudit(t, env.st, "muse.chat.approval_orphaned", 2)
+	detail := rows[1].Detail
+	for _, want := range []string{
+		"scanned=100", "cap=100", "coverage=capped", "candidates=100",
+	} {
+		if !strings.Contains(detail, want) {
+			t.Fatalf("capped coverage detail missing %q: %q", want, detail)
+		}
 	}
 }

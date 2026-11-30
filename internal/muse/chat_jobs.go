@@ -227,12 +227,22 @@ type ChatJob struct {
 	roundToolCallIDs map[string]bool
 	roundAmbiguous   bool
 	approvals        []ChatApprovalView
+	// approvalDispatched marks cards whose decide frame was written but whose
+	// result has not been observed yet. It is set under job.mu before the
+	// write-side lock is released, so a terminal transition racing the POST
+	// cannot classify the card as "never submitted".
+	approvalDispatched map[string]bool
 	// approvalsObservedAtMS is the last successful /approvals list read,
 	// including an empty list. Zero means no read ever succeeded.
 	approvalsObservedAtMS int64
 	// approvalOrphanWarned makes the terminal orphan notification once-per-job
 	// even if auditOutcome were ever called again.
 	approvalOrphanWarned bool
+	// approvalOrphanCaptured/report freeze the terminal classification at the
+	// winning finish() call, so a slow audit write cannot let a candidate
+	// expire after the job actually ended.
+	approvalOrphanCaptured bool
+	approvalOrphanReport   chatApprovalOrphanReport
 
 	session chatSession
 	cancel  context.CancelFunc
@@ -720,8 +730,8 @@ func (s *Service) stopChat(job *ChatJob, actor string, sendCancel bool) (*ChatJo
 		Cancel: result,
 		Actor:  actor,
 	}
-	if job.finish(out, now) {
-		s.auditOutcome(job, out, now)
+	if applied, ok := job.finish(out, now); ok {
+		s.auditOutcome(job, applied, now)
 		s.recordChatStatus(job, now)
 	}
 	return job.view(false), true
@@ -777,17 +787,20 @@ func (s *Service) runChatWorker(ctx context.Context, job *ChatJob) {
 	if job.cancelRequested() {
 		out := chatOutcome{Status: ChatStatusCancelled,
 			Error: &ChatError{Code: "muse_cancelled", Class: "cancel"}}
-		if job.finish(out, s.now().Unix()) {
-			s.auditOutcome(job, out, s.now().Unix())
+		now := s.now().Unix()
+		if applied, ok := job.finish(out, now); ok {
+			s.auditOutcome(job, applied, now)
 		}
 		return
 	}
 	out := s.driveChat(ctx, job)
-	if !job.finish(out, s.now().Unix()) {
+	now := s.now().Unix()
+	applied, ok := job.finish(out, now)
+	if !ok {
 		return
 	}
-	s.auditOutcome(job, out, s.now().Unix())
-	s.recordChatStatus(job, s.now().Unix())
+	s.auditOutcome(job, applied, now)
+	s.recordChatStatus(job, now)
 }
 
 func (s *Service) openChatSession(ctx context.Context, accountID string) (chatSession, error) {
@@ -1259,11 +1272,25 @@ func (s *Service) auditOutcome(job *ChatJob, o chatOutcome, now int64) {
 		log.Printf("muse chat: audit %s failed for %s: %v", action, job.ID, err)
 	}
 	// The caller reached this point only after winning the terminal
-	// transition (finish returned true). Emit the P0 orphan warning once,
-	// after the outcome audit, and never let its failure affect release.
+	// transition (finish returned true). The classification was frozen at that
+	// transition; the extra audit row is written off the release path so a
+	// busy SQLite store cannot keep the lease or job.done hostage.
 	if isChatTerminal(o.Status) {
-		s.maybeAuditApprovalOrphan(job, o.Status)
+		s.queueApprovalOrphanAudit(job, o.Status)
 	}
+}
+
+// queueApprovalOrphanAudit runs the P0 warning write in the background. The
+// worker's defer (releaseChat + close(job.done)) must never wait for it.
+func (s *Service) queueApprovalOrphanAudit(job *ChatJob, terminal string) {
+	if s == nil || job == nil || s.opts.DisableApprovalOrphanNotify {
+		return
+	}
+	s.approvalOrphanAudits.Add(1)
+	go func() {
+		defer s.approvalOrphanAudits.Done()
+		s.maybeAuditApprovalOrphan(job, terminal)
+	}()
 }
 
 func (s *Service) recordChatStatus(job *ChatJob, now int64) {
@@ -1581,11 +1608,21 @@ func (j *ChatJob) view(duplicate bool) *ChatJobView {
 	return v
 }
 
-func (j *ChatJob) finish(o chatOutcome, now int64) bool {
+// finish applies the first terminal transition and reports the outcome that
+// was actually committed. The returned outcome can differ from the argument:
+// when Canceled was already set (stopChat/kill switch), a timeout/replied
+// outcome is rewritten to cancelled, and the caller auditing the job must use
+// the committed value rather than the losing request's intent.
+//
+// The approval-orphan classification is frozen here, under the same lock that
+// wins the transition. The audit write happens later (off the release path),
+// but it must describe the moment the job ended, not the moment SQLite became
+// available.
+func (j *ChatJob) finish(o chatOutcome, now int64) (chatOutcome, bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if isChatTerminal(j.Status) {
-		return false
+		return chatOutcome{}, false
 	}
 	if j.Canceled {
 		o = chatOutcome{Status: ChatStatusCancelled, Cancel: firstNonEmpty(o.Cancel, j.Cancel),
@@ -1600,7 +1637,21 @@ func (j *ChatJob) finish(o chatOutcome, now int64) bool {
 	j.Err = o.Error
 	j.Cancel = firstNonEmpty(o.Cancel, j.Cancel)
 	j.Updated = now
-	return true
+	if isChatTerminal(o.Status) {
+		j.captureApprovalOrphanLocked(now * 1000)
+	}
+	return o, true
+}
+
+// captureApprovalOrphanLocked freezes the terminal candidate set at the winning
+// transition. It must be called with job.mu held.
+func (j *ChatJob) captureApprovalOrphanLocked(nowMS int64) {
+	if j.approvalOrphanCaptured {
+		return
+	}
+	j.approvalOrphanCaptured = true
+	j.approvalOrphanReport = classifyApprovalOrphans(
+		j.approvalOrphanViewsLocked(), j.approvalsObservedAtMS, nowMS)
 }
 
 func (j *ChatJob) advance(status string, now int64) {

@@ -298,6 +298,9 @@ type Service struct {
 	// timing variables.
 	approvalConfirms sync.WaitGroup
 	approvalPolls    sync.WaitGroup
+	// approvalOrphanAudits tracks the off-release-path orphan warning write so
+	// tests can wait for it. The worker never waits on this group.
+	approvalOrphanAudits sync.WaitGroup
 
 	// P0 orphan-warning counters. They are intentionally process-local
 	// metrics: losing them on restart cannot hide a timeout audit, and no

@@ -131,16 +131,19 @@ type chatProbeTransportError struct {
 func (e *chatProbeTransportError) Error() string { return e.err.Error() }
 func (e *chatProbeTransportError) Unwrap() error { return e.err }
 
-// probeDecideOnSessionNotify is probeDecideOnSession with a write-start hook.
+// probeDecideOnSessionNotify is probeDecideOnSession with a release hook. The
+// hook receives true only when the transport actually reached the write;
+// validation failures and lock acquisitions that never wrote release the job
+// lock with false, so callers must not record a submission in that case.
 // onWrite is guaranteed to be called exactly once on every return path, so a
 // caller holding a lock for the final check can release it safely.
-func probeDecideOnSessionNotify(ctx context.Context, sess chatProbeSession, approvalID, decision, variant string, onWrite func()) (*ChatProbeResult, error) {
+func probeDecideOnSessionNotify(ctx context.Context, sess chatProbeSession, approvalID, decision, variant string, onWrite func(started bool)) (*ChatProbeResult, error) {
 	var once sync.Once
 	var writeStarted atomic.Bool
 	release := func() {
 		once.Do(func() {
 			if onWrite != nil {
-				onWrite()
+				onWrite(writeStarted.Load())
 			}
 		})
 	}
