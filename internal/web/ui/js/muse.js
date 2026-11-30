@@ -448,7 +448,12 @@ function renderMuse() {
   renderStatus();
 }
 
-export async function refreshMuse() {
+// refreshMuse(opts) accepts an optional { stillCurrent } predicate. Callers that
+// can be superseded (the muse-chat route entry) pass their generation check in
+// so a response that lands after the operator already moved on is discarded
+// whole: no state write, no render, no timer. Checking only after the returned
+// promise resolves is too late — by then accounts/chatStatus are overwritten.
+export async function refreshMuse({ stillCurrent = null } = {}) {
   const table = $('museTable');
   if (!table) return false;
   const tbody = table.querySelector('tbody');
@@ -457,6 +462,7 @@ export async function refreshMuse() {
   }
   try {
     const r = await api(MUSE_ACCOUNTS);
+    if (stillCurrent && !stillCurrent()) return false;
     museState.accounts = r.accounts || [];
     museState.facets = r.facets || {};
     museState.status = r.status || null;
@@ -467,6 +473,7 @@ export async function refreshMuse() {
     if (currentRoute === 'muse') startMuseTimer();
     return true;
   } catch (err) {
+    if (stillCurrent && !stillCurrent()) return false;
     if (err.status === 401) {
       stopMuseTimer();
       return false;
@@ -1168,8 +1175,10 @@ export function museChatJobHTML(job, isNew = false) {
 // It is exported because the page clock (startMuseChatClock) keeps calling it
 // after the network poll stopped: a terminal job freezes the card but not the
 // upstream approval's absolute expiry, which must keep counting down in place.
-// The page clock is the only production caller. The poll render writes
-// structure only, so the same placeholder cannot be patched twice in one tick.
+// The page clock's tick is the only production caller. The poll render writes
+// structure only; after a structural replacement it asks that same tick for one
+// synchronous pass (requestMuseChatLiveTick), so a placeholder cannot be
+// patched twice with different `now` values in one tick.
 export function patchMuseChatLiveText(stream, jobs, nowSec) {
   if (!stream) return;
   const byId = new Map((jobs || []).map((j) => [j.chat_id, j]));
@@ -1241,6 +1250,17 @@ export function patchMuseChatLiveText(stream, jobs, nowSec) {
   });
 }
 
+// chatLiveTick is the running clock's own tick closure. renderMuseChatMessages
+// hands a structural replacement to this same entry (requestMuseChatLiveTick)
+// instead of calling patchMuseChatLiveText itself: there is still exactly one
+// patch path and one source of `now`, and the new nodes are filled before the
+// browser paints the frame that replaced them.
+let chatLiveTick = null;
+
+function requestMuseChatLiveTick() {
+  if (chatLiveTick) chatLiveTick();
+}
+
 // startMuseChatClock keeps the approval clocks moving independently of the
 // network poll. Before this, the only caller of the patch function was the job
 // poll, which stops on the terminal transition and left a still-valid Muse
@@ -1250,30 +1270,35 @@ export function patchMuseChatLiveText(stream, jobs, nowSec) {
 // render writes structure only, so a poll tick and a clock tick can never patch
 // the same placeholder with different `now` values.
 //
-// routeGen is the generation captured by openMuseChatRoute. It is checked
-// before the timer is created and again on every tick, so a timer that somehow
-// survives a leave (or a stale callback already queued) clears itself instead
-// of spinning until the next route switch.
-export function startMuseChatClock(routeGen = museState.chatRouteGen) {
-  stopMuseChatClock();
+// routeGen is the generation captured by openMuseChatRoute and is required: a
+// future async caller must say which entry it belongs to instead of silently
+// inheriting the current one. It is checked BEFORE stopMuseChatClock() (a stale
+// start must not tear down a live valid clock) and again on every tick, so a
+// timer that somehow survives a leave (or a stale callback already queued)
+// clears itself instead of spinning until the next route switch.
+export function startMuseChatClock(routeGen) {
   if (!museChatRouteCurrent(routeGen)) return;
+  stopMuseChatClock();
   let timer = null;
   const tick = () => {
     if (!museChatRouteCurrent(routeGen)) {
       if (timer !== null) clearInterval(timer);
       if (museState.chatClockTimer === timer) museState.chatClockTimer = null;
+      if (chatLiveTick === tick) chatLiveTick = null;
       return;
     }
     patchMuseChatLiveText($('mchatStream'), chatThreadJobs(), Math.floor(Date.now() / 1000));
   };
   // Paint the placeholders immediately; the network render deliberately does
   // not patch them anymore, so the first second must not stay blank.
+  chatLiveTick = tick;
   tick();
   timer = setInterval(tick, 1000);
   museState.chatClockTimer = timer;
 }
 
 export function stopMuseChatClock() {
+  chatLiveTick = null;
   if (museState.chatClockTimer !== null) {
     clearInterval(museState.chatClockTimer);
     museState.chatClockTimer = null;
@@ -1549,14 +1574,18 @@ export function renderMuseChatMessages() {
     stream.dataset.ready = '1';
     museState.chatSig = sig;
     museState.chatSeen = seen;
+    // The replacement above discarded every live node the clock had painted:
+    // countdowns, the streamed draft and the approval clocks all start as empty
+    // placeholders again. Ask the running clock for one tick through the same
+    // entry the interval uses, synchronously, before the browser can paint the
+    // new DOM; otherwise the countdown visibly blinks empty for up to a second.
+    // No second patch path: requestMuseChatLiveTick invokes the clock's tick.
+    requestMuseChatLiveTick();
     if (nearBottom) stream.scrollTop = stream.scrollHeight;
   }
-  // Countdown seconds and the streamed draft are deliberately NOT patched
-  // here. startMuseChatClock is the single tick entry that calls
-  // patchMuseChatLiveText, so a structure render and the once-per-second clock
-  // cannot race over the same placeholder with different `now` values. The
-  // clock paints on route entry and every second after, so a poll render is at
-  // most one tick stale instead of being patched twice.
+  // Countdown seconds and the streamed draft are not computed here: the clock is
+  // the only source of `now` and the only caller of patchMuseChatLiveText (a
+  // structural replacement requests that same tick above).
 }
 
 function renderMuseChat() {
@@ -1657,9 +1686,14 @@ async function loadMuseChatThread() {
     museState.chatThread = { peer_id: museState.chatPeer, session: museState.chatSession, jobs: [], sessions: [] };
     museState.chatError = '加载对话失败：' + err.message;
   } finally {
-    if (token === museState.chatLoadToken) {
+    // The whole cleanup is generation-guarded, not just the render: a leave
+    // bumps chatRouteGen but does not necessarily bump chatLoadToken, so a
+    // token-only check would still let this stale continuation clear the
+    // loading flag of a route the operator already left. stopMuseChat() and a
+    // newer entry reset the flag themselves.
+    if (stillCurrent()) {
       museState.chatLoading = false;
-      if (museChatRouteCurrent(routeGen)) renderMuseChat();
+      renderMuseChat();
     }
   }
 }
@@ -1684,12 +1718,19 @@ export async function openMuseChatRoute() {
   const parsed = parseMuseChatHash();
   const peer = parsed.peer;
   const reservedMain = isReservedChatSession(parsed.session);
+  // A thread load from the previous entry may still be in flight; its finally is
+  // generation-guarded, so this entry owns the loading flag from here on.
+  museState.chatLoading = false;
   // An old link may still carry session=main. Do not silently translate it
   // into a send target: show the explicit reason first, then remove the
   // reserved value from the URL, and only then load the main chat through the
   // empty value.
   const session = reservedMain ? '' : (parsed.session || '');
-  await refreshMuse();
+  // Pass this entry's validity into the refresh itself: the accounts handler
+  // writes accounts/chatStatus before returning, so a check after this await
+  // would be too late to keep a stale response from overwriting the newer
+  // route's state.
+  await refreshMuse({ stillCurrent: () => museChatRouteCurrent(routeGen) });
   if (!museChatRouteCurrent(routeGen)) return;
   let target = peer;
   if (!target) {
@@ -1953,6 +1994,9 @@ export function stopMuseChat() {
   // tick) before clearing the timers. Clearing alone loses the race: an entry
   // awaiting refreshMuse() would resume after this and start a fresh interval.
   museState.chatRouteGen++;
+  // The pending thread load's finally no longer owns this flag (it is
+  // generation-guarded), so the leave itself must release the panel spinner.
+  museState.chatLoading = false;
   if ($('mchatSettings')?.open) $('mchatSettings').close();
   stopChatPolling();
   stopMuseChatClock();

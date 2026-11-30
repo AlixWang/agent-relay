@@ -1,14 +1,22 @@
-// Behavioural regression test for the muse-chat route generation and the
-// single page-clock tick.
+// Behavioural regression test for the muse-chat route generation, the single
+// page-clock tick, and live-text ownership across structural re-renders.
 //
 //   node internal/web/ui/_muse-chat-clock.test.mjs
 //
-// The review finding: openMuseChatRoute() awaits refreshMuse(), and if the
-// operator leaves muse-chat during that await, stopMuseChat() clears the old
-// timer but the resumed async function used to start a fresh 1s interval. The
-// same value was also patched from both the page clock and the network render.
-// These checks drive the real module functions and a fake timer/dom, not just
-// rendered HTML.
+// The third review round found four remaining edges in the previous fix:
+//   1. Medium — openMuseChatRoute() checked the generation only after
+//      refreshMuse() returned, but the refresh had already written accounts and
+//      chatStatus. A stale accounts response overwrote the newer route's state.
+//   2. Medium — a structural re-render (first draft, frozen approval card)
+//      replaced the live nodes and left the countdown blank until the next
+//      interval tick.
+//   3. Low — the stale thread load's `finally` still cleared chatLoading after
+//      the operator had left the route.
+//   4. Low — startMuseChatClock(staleGen) stopped a live valid clock before it
+//      checked the generation.
+// These checks drive the real module functions with fake timers, DOM and fetch.
+// The stub innerHTML setter rebuilds its patch targets from the new markup, so a
+// test can only read the node that is actually on screen after a re-render.
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -43,6 +51,14 @@ const ACCOUNTS = {
   facets: { total: 1, ok: 1, needs_reauth: 0, auto_wake: 0, offline: 0, wake_unconfirmed: 0 },
   status: {},
   chat_status: { deploy_enabled: true, runtime_enabled: true, max_budget_secs: 300 },
+};
+// The stale payload of the out-of-order refresh: no accounts, chat deployment
+// switched off. If it lands after the newer entry, none of it may be applied.
+const STALE_ACCOUNTS = {
+  accounts: [],
+  facets: { total: 0, ok: 0, needs_reauth: 0, auto_wake: 0, offline: 0, wake_unconfirmed: 0 },
+  status: {},
+  chat_status: { deploy_enabled: false, runtime_enabled: false, max_budget_secs: 300 },
 };
 const THREAD = { peer_id: 'alice', session: '', sessions: [], jobs: [WAITING_JOB] };
 
@@ -100,81 +116,134 @@ globalThis.history = {
 };
 globalThis.localStorage = { getItem: () => null, setItem() {} };
 
-function makeStream({ deadline = WAITING_JOB.deadline_at, card = null } = {}) {
-  const state = {
-    writes: 0, countdownQueries: 0, cardQueries: 0,
-    html: '', hasCountdown: false, hasCard: false,
+// ---- stub DOM: a re-render detaches the old nodes -------------------------
+//
+// The previous round's stub returned one pre-built countdown/card object no
+// matter how often innerHTML was replaced, so a test could "verify" the live
+// text against a node that was no longer on screen. These builders parse the
+// markup that was just written and create fresh nodes, exactly like the browser
+// does when innerHTML discards the old tree.
+
+function buildCountdown(html) {
+  const m = html.match(/<span class="mchat-countdown" data-deadline="(\d+)"><\/span>/);
+  if (!m) return null;
+  return { dataset: { deadline: m[1] }, textContent: '' };
+}
+
+function buildDraft(html) {
+  const m = html.match(/data-chat-draft="([^"]+)"/);
+  if (!m) return null;
+  const target = { textContent: '' };
+  return {
+    dataset: { chatDraft: m[1] },
+    target,
+    querySelector(sel) { return sel === '.mchat-draft-text' ? target : null; },
   };
-  const countdown = { dataset: { deadline: String(deadline) }, textContent: '' };
+}
+
+function buildCard(html) {
+  if (!html.includes('mchat-approval-card')) return null;
+  const attr = (name) => {
+    const m = html.match(new RegExp(name + '="(\\d+)"'));
+    return m ? m[1] : '';
+  };
+  const idm = html.match(/<article class="mchat-approval-card" data-approval-id="([^"]+)"/);
+  const expires = attr('data-approval-expires');
+  const relay = attr('data-approval-relay-deadline');
+  const first = attr('data-approval-first-actionable');
+  const hasNear = /data-approval-near(?=[\s>])/.test(html);
+  const expiryEl = expires ? { dataset: { approvalExpires: expires }, textContent: '' } : null;
+  const relayEl = relay ? { dataset: { approvalRelayDeadline: relay }, textContent: '' } : null;
+  const firstEl = first ? { dataset: { approvalFirstActionable: first }, textContent: '' } : null;
+  const nearLeftEl = hasNear ? { textContent: '' } : null;
+  const nearEl = hasNear
+    ? { hidden: true, querySelector: (sel) => (sel === '[data-approval-near-left]' ? nearLeftEl : null) }
+    : null;
+  const buttons = [...html.matchAll(/<button[^>]*data-approval-act="([^"]+)"[^>]*data-approval-id="([^"]+)"[^>]*>/g)]
+    .map((m) => ({ dataset: { approvalAct: m[1], approvalId: m[2] }, disabled: false }));
+  const card = {
+    dataset: { approvalId: idm ? idm[1] : '' },
+    querySelector(sel) {
+      switch (sel) {
+        case '[data-approval-expires]': return expiryEl;
+        case '[data-approval-relay-deadline]': return relayEl;
+        case '[data-approval-first-actionable]': return firstEl;
+        case '[data-approval-near]': return nearEl;
+        case '[data-approval-near-left]': return nearLeftEl;
+        default: return null;
+      }
+    },
+    querySelectorAll(sel) { return sel === 'button[data-approval-act]' ? buttons : []; },
+  };
+  return { card, expiryEl, relayEl, firstEl, nearEl, nearLeftEl, buttons };
+}
+
+function makeStream() {
+  const state = {
+    writes: 0, countdownQueries: 0, cardQueries: 0, html: '',
+    countdown: null, draft: null, card: null, cardInfo: null,
+  };
   const stream = {
     dataset: {}, scrollTop: 0, clientHeight: 100, scrollHeight: 400,
     get innerHTML() { return state.html; },
     set innerHTML(v) {
       state.writes++;
       state.html = v;
-      // Mirror what a real innerHTML replacement does to the patch targets:
-      // a frozen card loses the job countdown, but keeps the approval card.
-      state.hasCountdown = v.includes('mchat-countdown');
-      state.hasCard = v.includes('mchat-approval-card');
+      // innerHTML discards every old node; rebuild the patch targets from the
+      // markup that is now on screen.
+      state.countdown = buildCountdown(v);
+      state.draft = buildDraft(v);
+      state.cardInfo = buildCard(v);
+      state.card = state.cardInfo ? state.cardInfo.card : null;
     },
     querySelectorAll(sel) {
       if (sel === '.mchat-countdown') {
         state.countdownQueries++;
-        return state.hasCountdown ? [countdown] : [];
+        return state.countdown ? [state.countdown] : [];
       }
-      if (sel === '[data-chat-draft]') return [];
+      if (sel === '[data-chat-draft]') return state.draft ? [state.draft] : [];
       if (sel === '.mchat-approval-card') {
         state.cardQueries++;
-        return state.hasCard && card ? [card] : [];
+        return state.card ? [state.card] : [];
       }
       return [];
     },
   };
-  return { stream, state, countdown };
-}
-
-function makeApprovalCard({ id = 'ap_dual', relay, expires, first = 0 }) {
-  const relayEl = { dataset: { approvalRelayDeadline: String(relay) }, textContent: '' };
-  const expiryEl = { dataset: { approvalExpires: String(expires) }, textContent: '' };
-  const firstEl = first ? { dataset: { approvalFirstActionable: String(first) }, textContent: '' } : null;
-  const nearLeft = { textContent: '' };
-  const nearEl = null;
-  const buttons = [{ dataset: { approvalId: id, approvalAct: 'deny' }, disabled: false }];
-  const card = {
-    dataset: { approvalId: id },
-    querySelector(sel) {
-      if (sel === '[data-approval-expires]') return expiryEl;
-      if (sel === '[data-approval-relay-deadline]') return relayEl;
-      if (sel === '[data-approval-first-actionable]') return firstEl;
-      if (sel === '[data-approval-near]') return nearEl;
-      return null;
-    },
-    querySelectorAll(sel) {
-      return sel === 'button[data-approval-act]' ? buttons : [];
-    },
-  };
-  buttons.forEach((b) => { b.closest = () => card; });
-  return { card, relayEl, expiryEl, nearLeft, buttons };
+  return { stream, state };
 }
 
 let accountsMode = 'immediate';
-let resolveAccounts = null;
+let threadMode = 'immediate';
+const pendingAccounts = [];
+const pendingThreads = [];
 const response = (body) => ({
   ok: true, status: 200, statusText: 'OK', json: async () => body,
+});
+const errorResponse = (status, body = {}) => ({
+  ok: false, status, statusText: 'ERR', json: async () => body,
 });
 globalThis.fetch = (url) => {
   const u = String(url);
   if (u === '/admin/muse/accounts') {
     if (accountsMode === 'deferred') {
-      return new Promise((resolve) => { resolveAccounts = () => resolve(response(ACCOUNTS)); });
+      return new Promise((resolve, reject) => { pendingAccounts.push({ resolve, reject }); });
     }
     return Promise.resolve(response(ACCOUNTS));
   }
-  if (u.startsWith('/admin/muse/chat/thread')) return Promise.resolve(response(THREAD));
+  if (u.startsWith('/admin/muse/chat/thread')) {
+    if (threadMode === 'deferred') {
+      return new Promise((resolve, reject) => { pendingThreads.push({ resolve, reject }); });
+    }
+    return Promise.resolve(response(THREAD));
+  }
   return Promise.reject(new Error('unexpected fetch ' + u));
 };
 
 function resetChatState() {
+  // Drop the live clock through the production stop entry: it also clears the
+  // module-level tick registration, so a previous section's closure cannot
+  // patch the next section's stream.
+  stopMuseChatClock();
   Object.assign(museState, {
     accounts: [], facets: {}, status: null, peers: [], loaded: false, error: '',
     chatStatus: null, chatThread: null, chatPeer: '', chatSession: '', chatJob: null,
@@ -183,10 +252,19 @@ function resetChatState() {
     chatSig: '', chatSeen: null, chatApprovalBusy: {}, chatApprovalError: {},
     chatApprovalAnnounced: {}, chatApprovalNearWarned: {},
   });
+  accountsMode = 'immediate';
+  threadMode = 'immediate';
+  pendingAccounts.length = 0;
+  pendingThreads.length = 0;
+  tbody._html = '';
   intervals.clear();
   timeouts.clear();
   nextTimer = 1;
 }
+
+// Let the immediate (non-deferred) responses resolve so an entry reaches its
+// next await. A real macrotask flushes every pending microtask first.
+const flush = () => new Promise((resolve) => realSetTimeout(resolve, 0));
 
 // Route the real app router through the real enter/leave handlers.
 let pendingEntry = null;
@@ -196,21 +274,20 @@ async function main() {
   // -- 1. leave during refreshMuse(): the deferred entry must not start a clock.
   resetChatState();
   accountsMode = 'deferred';
-  resolveAccounts = null;
   const first = makeStream();
   elements.mchatStream = first.stream;
   globalThis.location.hash = '#muse-chat?peer=alice';
   setRoute('muse-chat');
   const deferredEntry = pendingEntry;
   assert(deferredEntry, 'router entered muse-chat and invoked the real enter handler');
-  assert(typeof resolveAccounts === 'function', 'refreshMuse is suspended on the accounts request');
+  assert(pendingAccounts.length === 1, 'refreshMuse is suspended on the accounts request');
   assert(museState.chatPeer === '', 'entry has not set chat state before the await resolves');
 
   globalThis.location.hash = '#muse';
   setRoute('muse');
   assert(museState.chatRouteGen > 0, 'leaving bumps the route generation');
   const writesBeforeResume = first.state.writes;
-  resolveAccounts();
+  pendingAccounts[0].resolve(response(ACCOUNTS));
   await deferredEntry;
 
   assert(intervals.size === 0, 'no interval survives when the route is left during refreshMuse');
@@ -218,8 +295,60 @@ async function main() {
   assert(first.state.writes === writesBeforeResume, 'stale entry did not render the chat stream');
   assert(first.state.countdownQueries === 0, 'stale entry did not patch live text');
 
-  // -- 2. re-enter: the clock must work again and follow a real tick.
-  accountsMode = 'immediate';
+  // -- 2. Medium: two overlapping entries, the NEW accounts response lands
+  //       first. The stale response must be discarded inside refreshMuse, not
+  //       after it returns (the refresh already wrote accounts/chatStatus).
+  resetChatState();
+  accountsMode = 'deferred';
+  const overlapped = makeStream();
+  elements.mchatStream = overlapped.stream;
+  globalThis.location.hash = '#muse-chat?peer=alice';
+  setRoute('muse-chat');
+  const oldEntry = pendingEntry;
+  assert(pendingAccounts.length === 1, 'old entry is suspended on the accounts request');
+  setRoute('muse-chat'); // a newer entry on the same route, e.g. a hash re-entry
+  const newEntry = pendingEntry;
+  assert(pendingAccounts.length === 2, 'new entry issued its own accounts request');
+
+  pendingAccounts[1].resolve(response(ACCOUNTS)); // new response first
+  await newEntry;
+  assert(museState.accounts.length === 1 && museState.accounts[0].peer_id === 'alice',
+    'the newer entry applied its accounts');
+  assert(!!museState.chatStatus && museState.chatStatus.deploy_enabled === true,
+    'the newer entry applied the deployed chat status');
+  assert(tbody._html.includes('ma_1'), 'the newer entry rendered the account row');
+  const writesAfterNewEntry = overlapped.state.writes;
+
+  pendingAccounts[0].resolve(response(STALE_ACCOUNTS)); // stale response last
+  await oldEntry;
+  assert(museState.accounts.length === 1 && museState.accounts[0].peer_id === 'alice',
+    'the stale accounts response did not clear the newer account list');
+  assert(!!museState.chatStatus && museState.chatStatus.deploy_enabled === true,
+    'the stale accounts response did not switch chat deployment back off');
+  assert(tbody._html.includes('ma_1'), 'the stale accounts response did not re-render an empty table');
+  assert(overlapped.state.writes === writesAfterNewEntry, 'the stale refresh did not touch the chat stream');
+  assert(intervals.size === 1, 'the stale entry did not start or stop a clock');
+
+  // -- 2b. Medium: same race, but the stale refresh fails. The catch branch must
+  //        drop it before writing museState.error.
+  resetChatState();
+  accountsMode = 'deferred';
+  elements.mchatStream = makeStream().stream;
+  setRoute('muse-chat');
+  const failingOldEntry = pendingEntry;
+  setRoute('muse-chat');
+  const healthyNewEntry = pendingEntry;
+  assert(pendingAccounts.length === 2, 'both entries are suspended on the accounts request');
+  pendingAccounts[1].resolve(response(ACCOUNTS));
+  await healthyNewEntry;
+  pendingAccounts[0].reject(errorResponse(500, { error: 'accounts exploded' }));
+  await failingOldEntry;
+  assert(museState.error === '', 'the stale failed refresh did not write museState.error');
+  assert(museState.accounts.length === 1, 'the stale failed refresh kept the newer accounts');
+  assert(tbody._html.includes('ma_1'), 'the stale failed refresh did not render an error state');
+
+  // -- 3. re-enter: the clock must work again and follow a real tick.
+  resetChatState();
   const second = makeStream();
   elements.mchatStream = second.stream;
   globalThis.location.hash = '#muse-chat?peer=alice';
@@ -230,34 +359,39 @@ async function main() {
 
   assert(museState.chatPeer === 'alice', 're-entry selected the member');
   assert(intervals.size === 1, 're-entry started exactly one clock interval');
-  assert(second.state.hasCountdown === true, 'the thread render produced a countdown target');
-  assert(second.countdown.textContent === '100s', 'the clock painted the initial countdown');
+  assert(second.state.html.includes('mchat-countdown'), 'the thread render produced a countdown target');
+  assert(second.state.countdown.textContent === '100s', 'the clock painted the initial countdown');
   assert(second.state.countdownQueries > 0, 'the clock tick queried the countdown target');
 
-  const [[clockId, clock]] = [...intervals.entries()];
+  // -- 4. Low: a stale start must not tear down the live clock. The generation
+  //       check now runs BEFORE stopMuseChatClock().
+  const liveId = museState.chatClockTimer;
+  assert(intervals.has(liveId), 'the live clock owns a real interval');
+  startMuseChatClock(museState.chatRouteGen - 1);
+  assert(museState.chatClockTimer === liveId, 'a stale start left the live timer slot untouched');
+  assert(intervals.has(liveId), 'a stale start did not clear the live interval');
   Date.now = () => (BASE + 10) * 1000;
-  clock.fn();
-  assert(second.countdown.textContent === '90s', 'a later clock tick updates the countdown');
-  assert(intervals.size === 1, 'clock ticks do not stack intervals');
+  intervals.get(liveId).fn();
+  assert(second.state.countdown.textContent === '90s', 'the live clock still ticks after a stale start');
+  assert(intervals.size === 1, 'a stale start did not add an interval');
 
-  // -- 3. a generation-invalidated interval self-clears instead of spinning.
-  second.countdown.textContent = '';
+  // -- 5. a generation-invalidated interval self-clears instead of spinning.
+  second.state.countdown.textContent = '';
   museState.chatRouteGen += 1; // simulate a leave/entry racing a queued callback
-  clock.fn();
-  assert(!intervals.has(clockId), 'a stale interval callback cleared itself');
+  intervals.get(liveId).fn();
+  assert(!intervals.has(liveId), 'a stale interval callback cleared itself');
   assert(museState.chatClockTimer === null, 'a stale interval callback released the timer slot');
-  assert(second.countdown.textContent === '', 'a stale interval callback did not patch');
+  assert(second.state.countdown.textContent === '', 'a stale interval callback did not patch');
 
   startMuseChatClock(museState.chatRouteGen - 1);
   assert(intervals.size === 0, 'startMuseChatClock refuses to start with a stale generation');
 
-  // -- 4. the poll render writes structure only; the clock is the sole patcher.
-  const dualCard = makeApprovalCard({
-    id: 'ap_dual', relay: BASE + 100, expires: (BASE + 200) * 1000, first: 0,
-  });
-  const dualJob = {
+  // -- 6. Medium: a structural re-render must repaint the NEW live nodes before
+  //       the next interval, without opening a second patch path.
+  const draftJob = {
     ...WAITING_JOB,
     updated_at: BASE + 1,
+    partial_text: 'first draft',
     approvals: [{
       approval_id: 'ap_dual', status: 'pending', state: 'pending',
       method: 'POST', display: 'POST httpbin.org', path: 'https://httpbin.org',
@@ -268,54 +402,105 @@ async function main() {
       first_actionable_at_ms: (BASE - 10) * 1000,
     }],
   };
-  const third = makeStream({ deadline: dualJob.deadline_at, card: dualCard.card });
-  elements.mchatStream = third.stream;
+  const fourth = makeStream();
+  elements.mchatStream = fourth.stream;
   museState.chatPeer = 'alice';
-  museState.chatThread = { jobs: [dualJob] };
+  museState.chatThread = { jobs: [WAITING_JOB] };
   museState.chatSig = '';
   museState.chatSeen = null;
   museState.chatApprovalBusy = {};
   museState.chatApprovalError = {};
   museState.chatApprovalAnnounced = {};
   museState.chatApprovalNearWarned = {};
-  // Keep the same relative fixture as the previous round: relay deadline at
-  // +100s (Unix seconds), Muse expiry at +200s (Unix milliseconds), job
-  // deadline at +100s. Start the clock at +50s so the two clocks differ.
-  Date.now = () => (BASE + 50) * 1000;
+  Date.now = () => BASE * 1000;
 
+  // Production order on entry: render the structure, then start the clock,
+  // whose immediate tick paints the placeholders of that final structure.
   renderMuseChatMessages();
-  assert(third.state.writes === 1, 'the poll render wrote the thread structure');
-  assert(third.state.countdownQueries === 0, 'the poll render never queries the countdown target');
-  assert(third.state.cardQueries === 0, 'the poll render never queries the approval card');
-  assert(third.countdown.textContent === '', 'the poll render left live text to the clock');
-  assert(dualCard.relayEl.textContent === '' && dualCard.expiryEl.textContent === '',
-    'the poll render left approval live text to the clock');
+  assert(fourth.state.writes === 1, 'the entry render wrote the thread structure');
+  startMuseChatClock(museState.chatRouteGen);
+  assert(fourth.state.countdown.textContent === '100s', 'the clock painted the entry structure');
 
-  startMuseChatClock();
-  assert(intervals.size === 1, 'the clock is the single active tick entry');
-  assert(third.countdown.textContent === '50s', 'clock tick owns the job countdown');
-  assert(dualCard.relayEl.textContent === '50s', 'relay deadline is still seconds');
-  assert(dualCard.expiryEl.textContent === '2 分钟', 'Muse expiry is milliseconds (150s away)');
+  // First poll draft: the draft alert appears, so the poll render replaces the
+  // structure. The countdown, draft and approval clocks must be repainted in the
+  // NEW nodes immediately — before any interval callback runs.
+  museState.chatThread = { jobs: [draftJob] };
+  renderMuseChatMessages();
+  assert(fourth.state.writes === 2, 'the first draft rewrote the structure once');
+  assert(fourth.state.countdown.textContent === '100s',
+    'a structural re-render repainted the NEW job countdown before the next interval');
+  assert(fourth.state.draft && fourth.state.draft.target.textContent === 'first draft',
+    'a structural re-render repainted the NEW draft node before the next interval');
+  assert(fourth.state.cardInfo && fourth.state.cardInfo.expiryEl.textContent === '3 分钟',
+    'a structural re-render repainted the NEW approval expiry before the next interval');
+  assert(fourth.state.cardInfo.relayEl.textContent === '1 分钟',
+    'a structural re-render repainted the NEW relay deadline before the next interval');
+  assert(intervals.size === 1, 'a structural re-render did not start a second interval');
+
+  // Clock keeps owning `now`: relay deadline is Unix seconds (+100s), Muse
+  // expiry is Unix milliseconds (+200s), job deadline is +100s.
+  Date.now = () => (BASE + 50) * 1000;
+  [...intervals.values()][0].fn();
+  assert(fourth.state.countdown.textContent === '50s', 'the job countdown follows the clock');
+  assert(fourth.state.cardInfo.relayEl.textContent === '50s', 'relay deadline is still seconds');
+  assert(fourth.state.cardInfo.expiryEl.textContent === '2 分钟', 'Muse expiry is milliseconds (150s away)');
 
   Date.now = () => (BASE + 110) * 1000;
   [...intervals.values()][0].fn();
-  assert(third.countdown.textContent === '0s', 'job countdown reached its floor');
-  assert(dualCard.relayEl.textContent === '已停止等待', 'relay clock reports the job wait ended');
-  assert(dualCard.expiryEl.textContent === '1 分钟', 'Muse expiry keeps counting after the relay wait');
-  assert(intervals.size === 1, 'the clock remains the single tick entry after a poll render');
+  assert(fourth.state.countdown.textContent === '0s', 'job countdown reached its floor');
+  assert(fourth.state.cardInfo.relayEl.textContent === '已停止等待', 'relay clock reports the job wait ended');
+  assert(fourth.state.cardInfo.expiryEl.textContent === '1 分钟', 'Muse expiry keeps counting after the relay wait');
 
-  // Freeze the job: the job countdown disappears from the structure, but the
-  // approval card's Muse expiry must keep ticking on the same clock.
+  // Freeze the job: the countdown disappears and the approval card is rebuilt.
+  // Read the NEW card node immediately after the render, with no interval tick
+  // in between — the previous test reused the detached old node here.
+  const frozenCardInfo = fourth.state.cardInfo;
+  const frozenCountdown = fourth.state.countdown;
   museState.chatThread = {
-    jobs: [{ ...dualJob, status: 'timeout', updated_at: BASE + 111 }],
+    jobs: [{ ...draftJob, status: 'timeout', updated_at: BASE + 111 }],
   };
   renderMuseChatMessages();
-  assert(third.state.hasCountdown === false, 'frozen job render has no countdown placeholder');
-  assert(dualCard.expiryEl.textContent === '1 分钟', 'poll render did not reset the Muse expiry text');
+  assert(fourth.state.writes === 3, 'freezing the job rewrote the structure once');
+  assert(fourth.state.countdown === null && frozenCountdown.textContent === '0s',
+    'the frozen structure dropped the countdown and did not patch the detached node');
+  assert(fourth.state.cardInfo !== frozenCardInfo, 'the frozen structure built a NEW approval card node');
+  assert(fourth.state.cardInfo.expiryEl.textContent === '1 分钟',
+    'the frozen card NEW node was repainted before the next interval');
+  assert(fourth.state.cardInfo.relayEl.textContent === '已停止等待',
+    'the frozen card NEW relay node was repainted before the next interval');
+  assert(fourth.state.draft.target.textContent === 'first draft',
+    'the frozen card NEW draft node was repainted before the next interval');
+
   Date.now = () => (BASE + 150) * 1000;
   [...intervals.values()][0].fn();
-  assert(dualCard.expiryEl.textContent === '50s', 'frozen card Muse expiry still follows the clock');
-  assert(dualCard.relayEl.textContent === '已停止等待', 'relay stays stopped after the job froze');
+  assert(fourth.state.cardInfo.expiryEl.textContent === '50s', 'frozen card Muse expiry still follows the clock');
+  assert(fourth.state.cardInfo.relayEl.textContent === '已停止等待', 'relay stays stopped after the job froze');
+  assert(intervals.size === 1, 'the clock remains the single tick entry after structural re-renders');
+
+  // -- 7. Low: leaving while a thread request is suspended resets chatLoading
+  //       and the stale `finally` must not write it (nor render).
+  resetChatState();
+  threadMode = 'deferred';
+  const leaving = makeStream();
+  elements.mchatStream = leaving.stream;
+  globalThis.location.hash = '#muse-chat?peer=alice';
+  setRoute('muse-chat');
+  const loadingEntry = pendingEntry;
+  await flush();
+  assert(pendingThreads.length === 1, 'the thread request is suspended');
+  assert(museState.chatLoading === true, 'the pending thread load owns the loading flag');
+
+  globalThis.location.hash = '#muse';
+  setRoute('muse');
+  assert(museState.chatLoading === false, 'leaving the route reset the loading flag');
+  const writesAfterLeave = leaving.state.writes;
+  pendingThreads[0].resolve(response(THREAD));
+  await loadingEntry;
+  assert(museState.chatLoading === false, 'the stale thread finally did not change chatLoading');
+  assert(museState.chatThread === null, 'the stale thread response was not stored');
+  assert(leaving.state.writes === writesAfterLeave, 'the stale thread finally did not render');
+  assert(museState.chatTimer === null, 'the stale thread response did not restart the poll');
+  assert(intervals.size === 0, 'the stale thread response did not restart the clock');
 
   // -- cleanup
   globalThis.location.hash = '#muse';
