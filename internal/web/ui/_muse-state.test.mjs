@@ -16,7 +16,7 @@ const {
   museVMText, museVMTitle, museChatHash, parseMuseChatHash,
   museChatCodeText, museChatErrorText, museChatBudget, museChatCountdown,
   museChatContextMatches, museChatJobHTML, museChatJobsHTML, museState,
-  renderMuseChatMessages,
+  renderMuseChatMessages, patchMuseChatLiveText,
 } = mod;
 
 const assert = (cond, msg) => {
@@ -170,11 +170,12 @@ assert(fresh.replace(/ is-new/g, '') === stable,
   'the animation class is the only difference between written markup and signature');
 assert(!museChatJobsHTML(liveJobs, null).includes('is-new'), 'first paint animates nothing');
 
-// --- poll tick against a stub DOM ------------------------------------------
+// --- poll render + clock tick against a stub DOM ---------------------------
 //
 // The renderer is driven with a minimal element: the contract is that a tick
-// carrying the same jobs writes no innerHTML at all, and that the countdown
-// and the streamed draft are patched as text instead. A regression here is
+// carrying the same jobs writes no innerHTML at all. The live text (countdown
+// and streamed draft) is owned by the page clock, so these checks drive the
+// production patch entry explicitly after each render. A regression here is
 // exactly the reported "the page blinks on every second".
 const stream = {
   dataset: {}, scrollTop: 0, clientHeight: 100, scrollHeight: 400, writes: 0,
@@ -218,23 +219,29 @@ museState.chatSig = '';
 museState.chatSeen = null;
 renderMuseChatMessages();
 assert(stream.writes === 1, 'first render writes the stream once');
+patchMuseChatLiveText(stream, [waitJob], baseSecs);
 const tick = stream.countdowns.get(String(waitJob.deadline_at));
-assert(tick && tick.textContent === '100s', 'countdown is filled from the deadline');
+assert(tick && tick.textContent === '100s', 'clock tick fills the countdown from the deadline');
 
 Date.now = () => (baseSecs + 1) * 1000;
 renderMuseChatMessages();
-assert(stream.writes === 1, 'a tick with unchanged jobs does not rewrite the stream');
-assert(tick.textContent === '99s', 'a tick patches the seconds in place');
+assert(stream.writes === 1, 'a render with unchanged jobs does not rewrite the stream');
+patchMuseChatLiveText(stream, [waitJob], baseSecs + 1);
+assert(tick.textContent === '99s', 'clock tick patches the seconds in place');
 
-museState.chatThread = { jobs: [{ ...waitJob, partial_text: 'still' }] };
+const draftJob = { ...waitJob, partial_text: 'still' };
+museState.chatThread = { jobs: [draftJob] };
 renderMuseChatMessages();
 const draftWrites = stream.writes;
 assert(draftWrites === 2, 'a draft appearing rewrites the stream once');
-assert(stream.drafts.get('mc_1').target.textContent === 'still', 'draft text is filled in');
-museState.chatThread = { jobs: [{ ...waitJob, partial_text: 'still writing' }] };
+patchMuseChatLiveText(stream, [draftJob], baseSecs + 1);
+assert(stream.drafts.get('mc_1').target.textContent === 'still', 'clock tick fills the draft text');
+const growingDraftJob = { ...waitJob, partial_text: 'still writing' };
+museState.chatThread = { jobs: [growingDraftJob] };
 renderMuseChatMessages();
 assert(stream.writes === draftWrites, 'a growing draft does not rewrite the stream');
-assert(stream.drafts.get('mc_1').target.textContent === 'still writing', 'a growing draft is patched in place');
+patchMuseChatLiveText(stream, [growingDraftJob], baseSecs + 1);
+assert(stream.drafts.get('mc_1').target.textContent === 'still writing', 'clock tick patches the growing draft in place');
 
 museState.chatThread = { jobs: [{ ...waitJob, status: 'timeout', deadline_at: 0, updated_at: baseSecs + 2 }] };
 renderMuseChatMessages();
