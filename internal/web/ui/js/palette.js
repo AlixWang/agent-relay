@@ -1,6 +1,6 @@
 // Global Command Palette (⌘K / Ctrl+K) for agent-relay console
 import { api } from './api.js';
-import { $, esc, icon, setupDialog, toast } from './utils.js';
+import { $, esc, icon, setupDialog, toast, getResolvedTheme } from './utils.js';
 import { routeMeta, setRoute, toggleSidebarCollapsed } from './router.js';
 import { lastStats } from './auth.js';
 
@@ -257,7 +257,7 @@ function renderList() {
   const input = $('cmdPaletteInput');
   if (!list) return;
 
-  const theme = document.documentElement.dataset.theme || 'dark';
+  const theme = getResolvedTheme();
   const collapsed = $('app')?.classList.contains('sb-collapsed') || false;
   const all = buildPaletteItems({
     routes: routeMeta,
@@ -339,7 +339,7 @@ function executeItem(item) {
     case 'action':
       if (item.action === 'toggle-theme') {
         $('themeBtn')?.click();
-        toast(`已切换至${document.documentElement.dataset.theme === 'dark' ? '深色' : '浅色'}主题`, 'info', 1800);
+        toast(`已切换至${getResolvedTheme() === 'dark' ? '深色' : '浅色'}主题`, 'info', 1800);
       } else if (item.action === 'toggle-sidebar') {
         toggleSidebarCollapsed();
       } else if (item.action === 'create-room') {

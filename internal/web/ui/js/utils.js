@@ -167,21 +167,66 @@ export function promptInput({ title = '输入', hint = '', value = '', placehold
   });
 }
 
+export function getResolvedTheme() {
+  const override = document.documentElement.dataset.theme;
+  if (override === 'light' || override === 'dark') return override;
+  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
 export function initTheme() {
   const btn = $('themeBtn');
-  const getTheme = () => document.documentElement.dataset.theme || 'dark';
-  const applyTheme = (t) => {
-    document.documentElement.dataset.theme = t;
-    try { localStorage.setItem('ar-theme', t); } catch {}
-    if (btn) {
-      btn.innerHTML = icon(t === 'dark' ? 'sun' : 'moon');
-      btn.setAttribute('data-tip', t === 'dark' ? '切换浅色主题' : '切换深色主题');
-    }
+  const getSystemTheme = () => (window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+
+  const syncThemeUI = () => {
+    if (!btn) return;
+    const resolved = getResolvedTheme();
+    const label = resolved === 'dark' ? '切换浅色主题' : '切换深色主题';
+    btn.innerHTML = icon(resolved === 'dark' ? 'sun' : 'moon');
+    btn.setAttribute('data-tip', label);
+    btn.setAttribute('aria-label', label);
   };
-  applyTheme(getTheme());
+
+  const applyOverride = (val) => {
+    const meta = document.querySelector('meta[name="color-scheme"]');
+    if (val === 'light' || val === 'dark') {
+      if (meta) meta.content = val;
+      document.documentElement.dataset.theme = val;
+    } else {
+      if (meta) meta.content = 'light dark';
+      delete document.documentElement.dataset.theme;
+    }
+    syncThemeUI();
+  };
+
+  let saved = null;
+  try {
+    const raw = localStorage.getItem('ar-theme');
+    if (raw === 'light' || raw === 'dark') saved = raw;
+  } catch {}
+  applyOverride(saved);
+
   if (btn) {
-    btn.onclick = () => applyTheme(getTheme() === 'dark' ? 'light' : 'dark');
+    btn.onclick = () => {
+      const target = getResolvedTheme() === 'dark' ? 'light' : 'dark';
+      const sys = getSystemTheme();
+      if (target === sys) {
+        try { localStorage.removeItem('ar-theme'); } catch {}
+        applyOverride(null);
+      } else {
+        try { localStorage.setItem('ar-theme', target); } catch {}
+        applyOverride(target);
+      }
+    };
   }
+
+  window.addEventListener('storage', (e) => {
+    if (e.key !== 'ar-theme') return;
+    applyOverride(e.newValue === 'light' || e.newValue === 'dark' ? e.newValue : null);
+  });
+
+  window.matchMedia?.('(prefers-color-scheme: dark)')?.addEventListener('change', () => {
+    syncThemeUI();
+  });
 }
 
 export function renderPager(targetEl, { total, page, pageSize, onPage, onPageSize }) {

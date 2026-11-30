@@ -1,18 +1,22 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-<meta name="color-scheme" content="dark light">
-<title>agent-relay · 运维控制台</title>
+<meta name="color-scheme" content="light dark">
 <script>
-  // Apply saved theme and sidebar rail state before first paint.
+  // Apply saved theme override and sidebar rail state before first paint.
   try {
     const t = localStorage.getItem('ar-theme');
-    if (t) document.documentElement.dataset.theme = t;
+    if (t === 'light' || t === 'dark') {
+      const m = document.querySelector('meta[name="color-scheme"]');
+      if (m) m.content = t;
+      document.documentElement.dataset.theme = t;
+    }
     if (localStorage.getItem('ar-sb-collapsed') === '1') document.documentElement.dataset.sb = 'collapsed';
   } catch {}
 </script>
+<title>agent-relay · 运维控制台</title>
 <link rel="stylesheet" href="/style.css?v={{ASSET_V}}">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg?v={{ASSET_V}}">
 </head>
@@ -22,20 +26,20 @@
 <svg xmlns="http://www.w3.org/2000/svg" style="position:absolute;width:0;height:0;overflow:hidden;pointer-events:none" aria-hidden="true">
   <defs>
     <linearGradient id="logo-arc-a" x1="15" y1="38" x2="43" y2="18" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#a5b4fc" style="stop-color:var(--logo-arc-hi)"/>
-      <stop offset="100%" stop-color="#5e6ad2" style="stop-color:var(--logo-arc-lo)"/>
+      <stop offset="0%" stop-color="#8ab4f8" style="stop-color:var(--logo-arc-hi)"/>
+      <stop offset="100%" stop-color="#1a73e8" style="stop-color:var(--logo-arc-lo)"/>
     </linearGradient>
     <linearGradient id="logo-arc-b" x1="49" y1="26" x2="21" y2="46" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#a5b4fc" style="stop-color:var(--logo-arc-hi)"/>
-      <stop offset="100%" stop-color="#5e6ad2" style="stop-color:var(--logo-arc-lo)"/>
+      <stop offset="0%" stop-color="#8ab4f8" style="stop-color:var(--logo-arc-hi)"/>
+      <stop offset="100%" stop-color="#1a73e8" style="stop-color:var(--logo-arc-lo)"/>
     </linearGradient>
     <radialGradient id="logo-halo" cx="32" cy="32" r="9" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#f43f5e" stop-opacity="0.42" style="stop-color:var(--logo-core-lo)"/>
-      <stop offset="100%" stop-color="#f43f5e" stop-opacity="0" style="stop-color:var(--logo-core-lo)"/>
+      <stop offset="0%" stop-color="#4285f4" stop-opacity="0.34" style="stop-color:var(--logo-core-lo)"/>
+      <stop offset="100%" stop-color="#4285f4" stop-opacity="0" style="stop-color:var(--logo-core-lo)"/>
     </radialGradient>
     <linearGradient id="logo-core" x1="28" y1="27" x2="36" y2="37" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#ff7a96" style="stop-color:var(--logo-core-hi)"/>
-      <stop offset="100%" stop-color="#f43f5e" style="stop-color:var(--logo-core-lo)"/>
+      <stop offset="0%" stop-color="#8ab4f8" style="stop-color:var(--logo-core-hi)"/>
+      <stop offset="100%" stop-color="#1a73e8" style="stop-color:var(--logo-core-lo)"/>
     </linearGradient>
     <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
     <symbol id="i-user" viewBox="0 0 24 24"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></symbol>
@@ -604,6 +608,15 @@
 
               <!-- Input Area -->
               <form class="cmd-composer-box" @submit.prevent="sendMessage()">
+                <div class="cmd-input-row">
+                  <textarea id="cmdComposerTextarea"
+                    x-model="payload"
+                    @keydown="handleComposerKeydown($event)"
+                    rows="2"
+                    :placeholder="'以 operator 身份发送至 ' + activeTarget.name + '... 点名使用 @身份'"
+                    required></textarea>
+                </div>
+
                 <div class="cmd-composer-toolbar">
                   <div class="cmd-kind-toggle">
                     <label class="kind-opt" :class="{ 'active': kind === 'task' }">
@@ -617,22 +630,15 @@
                       <span>知会/闲聊 (chat)</span>
                     </label>
                   </div>
-                  <div class="cmd-hint muted xs">
-                    Enter 发送 · Shift+Enter 换行
+                  <div class="cmd-composer-actions">
+                    <div class="cmd-hint muted xs">
+                      Enter 发送 · Shift+Enter 换行
+                    </div>
+                    <button type="submit" class="btn btn-primary cmd-send-btn" :disabled="sending || !payload.trim()">
+                      <span x-show="!sending"><svg class="icon xs"><use href="#i-send"/></svg> 发送</span>
+                      <span x-show="sending">发送中...</span>
+                    </button>
                   </div>
-                </div>
-
-                <div class="cmd-input-row">
-                  <textarea id="cmdComposerTextarea"
-                    x-model="payload"
-                    @keydown="handleComposerKeydown($event)"
-                    rows="3"
-                    :placeholder="'以 operator 身份发送至 ' + activeTarget.name + '... 点名使用 @身份'"
-                    required></textarea>
-                  <button type="submit" class="btn btn-primary cmd-send-btn" :disabled="sending || !payload.trim()">
-                    <span x-show="!sending"><svg class="icon xs"><use href="#i-send"/></svg> 发送</span>
-                    <span x-show="sending">发送中...</span>
-                  </button>
                 </div>
               </form>
             </div>

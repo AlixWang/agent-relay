@@ -4,6 +4,7 @@ import { $, esc, icon, fmtTime, ago, renderPager, toast, confirmAction, promptIn
 
 const state = {
   view: 'services',
+  renderedView: '',
   page: 1,
   pageSize: 20,
   refreshSeq: 0,
@@ -23,12 +24,14 @@ function auditQuery() {
 }
 
 function setHeaders(table, labels) {
+  if (state.renderedView === state.view) return;
   const thead = table.querySelector('thead');
   thead.innerHTML = `<tr>${labels.map((l) => `<th>${esc(l)}</th>`).join('')}</tr>`;
 }
 
 function skeleton(table, cols) {
   const tbody = table.querySelector('tbody');
+  if (state.renderedView === state.view && tbody && tbody.children.length > 0) return;
   tbody.innerHTML = `<tr class="skel"><td colspan="${cols}"><i></i></td></tr>`;
 }
 
@@ -120,6 +123,7 @@ export async function refreshMCP() {
     else if (state.view === 'peers') await renderPeers(table, seq);
     else if (state.view === 'approvals') await renderApprovals(table, seq);
     else await renderAudit(table, seq);
+    if (seq === state.refreshSeq) state.renderedView = state.view;
   } catch (err) {
     if (seq !== state.refreshSeq || err.status === 401) return;
     const cols = table.querySelectorAll('thead th').length || 1;

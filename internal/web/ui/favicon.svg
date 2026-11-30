@@ -1,48 +1,48 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
   <style>
-    .bg-s1 { stop-color: #1e253e; }
-    .bg-s2 { stop-color: #0f1320; }
-    .rim { stroke: rgba(165, 180, 252, 0.24); }
-    .a1-s1 { stop-color: #a5b4fc; }
-    .a1-s2 { stop-color: #5e6ad2; }
-    .a2-s1 { stop-color: #818cf8; }
-    .a2-s2 { stop-color: #4f5bd5; }
-    .echo { stroke: #818cf8; }
-    .c-s1 { stop-color: #ff7a96; }
-    .c-s2 { stop-color: #f43f5e; }
+    .bg-s1 { stop-color: #202124; }
+    .bg-s2 { stop-color: #131314; }
+    .rim { stroke: rgba(138, 180, 248, 0.24); }
+    .a1-s1 { stop-color: #a8c7fa; }
+    .a1-s2 { stop-color: #4285f4; }
+    .a2-s1 { stop-color: #8ab4f8; }
+    .a2-s2 { stop-color: #1a73e8; }
+    .echo { stroke: #8ab4f8; }
+    .c-s1 { stop-color: #81c995; }
+    .c-s2 { stop-color: #34a853; }
     @media (prefers-color-scheme: light) {
       .bg-s1 { stop-color: #ffffff; }
-      .bg-s2 { stop-color: #ecefff; }
-      .rim { stroke: rgba(79, 91, 213, 0.22); }
-      .a1-s1 { stop-color: #6366f1; }
-      .a1-s2 { stop-color: #434ec0; }
-      .a2-s1 { stop-color: #5562cc; }
-      .a2-s2 { stop-color: #3f48b0; }
-      .echo { stroke: #4f5bd5; }
-      .c-s1 { stop-color: #fb7185; }
-      .c-s2 { stop-color: #e11d48; }
+      .bg-s2 { stop-color: #f1f3f4; }
+      .rim { stroke: rgba(26, 115, 232, 0.22); }
+      .a1-s1 { stop-color: #4285f4; }
+      .a1-s2 { stop-color: #1a73e8; }
+      .a2-s1 { stop-color: #1a73e8; }
+      .a2-s2 { stop-color: #1558d6; }
+      .echo { stroke: #1a73e8; }
+      .c-s1 { stop-color: #34a853; }
+      .c-s2 { stop-color: #137333; }
     }
   </style>
   <defs>
     <linearGradient id="fbg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" class="bg-s1" stop-color="#1e253e"/>
-      <stop offset="100%" class="bg-s2" stop-color="#0f1320"/>
+      <stop offset="0%" class="bg-s1" stop-color="#202124"/>
+      <stop offset="100%" class="bg-s2" stop-color="#131314"/>
     </linearGradient>
     <linearGradient id="fa1" x1="15" y1="38" x2="43" y2="18" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" class="a1-s1" stop-color="#a5b4fc"/>
-      <stop offset="100%" class="a1-s2" stop-color="#5e6ad2"/>
+      <stop offset="0%" class="a1-s1" stop-color="#a8c7fa"/>
+      <stop offset="100%" class="a1-s2" stop-color="#4285f4"/>
     </linearGradient>
     <linearGradient id="fa2" x1="49" y1="26" x2="21" y2="46" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" class="a2-s1" stop-color="#818cf8"/>
-      <stop offset="100%" class="a2-s2" stop-color="#4f5bd5"/>
+      <stop offset="0%" class="a2-s1" stop-color="#8ab4f8"/>
+      <stop offset="100%" class="a2-s2" stop-color="#1a73e8"/>
     </linearGradient>
     <radialGradient id="fhalo" cx="32" cy="32" r="9" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#f43f5e" stop-opacity="0.38"/>
-      <stop offset="100%" stop-color="#f43f5e" stop-opacity="0"/>
+      <stop offset="0%" stop-color="#4285f4" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#1a73e8" stop-opacity="0"/>
     </radialGradient>
     <linearGradient id="fcore" x1="28" y1="27" x2="36" y2="37" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" class="c-s1" stop-color="#ff7a96"/>
-      <stop offset="100%" class="c-s2" stop-color="#f43f5e"/>
+      <stop offset="0%" class="c-s1" stop-color="#81c995"/>
+      <stop offset="100%" class="c-s2" stop-color="#34a853"/>
     </linearGradient>
   </defs>
   <rect class="rim" x="1.5" y="1.5" width="61" height="61" rx="15.5" fill="url(#fbg)" stroke-width="1.5"/>
