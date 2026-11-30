@@ -2478,7 +2478,17 @@ button.ack-badge:is(.ok, .warn) {
 .mchat-approval-foot { display: flex; gap: var(--s-2); align-items: baseline; flex-wrap: wrap; font-size: var(--fs-xs); }
 .mchat-approval-details summary { cursor: pointer; color: var(--muted); }
 .mchat-approval-details code { overflow-wrap: anywhere; }
-.mchat-approval-expiry { font-variant-numeric: tabular-nums; }
+.mchat-approval-expiry, .mchat-approval-deadline { font-variant-numeric: tabular-nums; }
+.mchat-approval-deadlines {
+  display: flex; gap: var(--s-3); flex-wrap: wrap;
+  color: var(--muted); font-size: var(--fs-xs);
+}
+.mchat-approval-first-actionable,
+.mchat-approval-near {
+  margin: 0; font-size: var(--fs-xs); line-height: 1.6;
+}
+.mchat-approval-first-actionable { color: var(--muted); }
+.mchat-approval-near { color: var(--warn); font-weight: 600; }
 .chat-reply { display: flex; flex-direction: column; gap: var(--s-2); }
 
 /* Work Queue */

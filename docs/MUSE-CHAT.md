@@ -29,7 +29,7 @@ v2 相对 v1 的变化：删除开通同意弹窗与两次发送确认，`chat_e
 - 线程来源只有本进程内存 job：`GET /admin/muse/chat/thread?peer_id=...&session=...` 返回最近 1 小时的 jobs（操作者已发文本、回复、状态）。刷新后同进程 1 小时内可恢复；进程重启或超过 1 小时显示边界提示 + “去 Muse 查看”。**不落库、不读 `chat.history` 回填**。
 - 历史文本只在 thread 端点返回（admin-only、不写日志/审计）；job 轮询端点 `GET /admin/muse/chat/{id}` 仍不返回文本。
 - 一次一个在途 job：发送按钮在 active 时禁用（仍可继续打字）。收到 409 `muse_chat_in_progress` 时自动附着现有 `chat_id` 读取进展；不排队。
-- 可通过页眉下拉切换线程，也可在「对话设置」输入已有线程 ID。`session` 参数标识线程，未知 ID 由服务端返回 `unknown_session`。
+- 可通过页眉下拉切换线程，也可在「对话设置」输入已有线程 ID。`session` 参数标识线程，未知 ID 由服务端返回 `unknown_session`。空 `session` 表示成员主聊天；字面 `main` 是保留字，`StartChat`/`ChatThread` 统一返回 400 `reserved_session_id`，不会创建 job，也不会静默改投主聊天。旧链接带 `session=main` 时，控制台**先显示保留字错误，再 `replaceState` 移除 `session=main`，最后以空 session 读取主线程**；手填 `main` 的错误显示在「对话设置」对话框内的错误元素中，不会落到对话框背后的对话页。
 - 「对话设置」可调整等待回复的时长：面板默认选中服务端上限（`max_budget_secs`，示例配置 300 秒；服务端 `muse_chat_default_budget_secs` 仍默认 180 秒），范围 30–300 秒。Muse agent 长任务常超过 3 分钟，且 `timeout` 是终态（不追认迟到回复），所以默认给足上限。倒计时从确认投递开始。
 - 对话进行中，输入区显示「停止」。确认后调用 `chat.cancel`。「对话设置」内可查看运行时状态、返回 Muse 页或停用成员。停用仍需确认，记录 `access_revoke` 审计并停止本地等待。
 - 输入框上方常驻提示，说明成员可见、消息不可撤回、可能触发 agent 操作，以及原生审批入口。
@@ -57,6 +57,9 @@ preparing → sending → confirming → waiting → replied
 - `waiting`：从确认投递起算预算（默认 180s，最大 300s），每 2s ±10% 轮询 `chat.history limit=20`；连续 3 次瞬态失败才重连一次只读继续，再失败 → `reply_unknown`。
 - 回复判定：`message.assistant` + `seq>baseline` + 两处 `reply_to_message_id` 都为空 + 有文本/agent 附件/卡片 + `status` 非空 + scope 匹配；`reply_to_message_id` 非空是主动推送，不算回复。同一窗口的后续候选放 `additional_replies`；期间有其他 user → `confidence=ambiguous` + warning，不阻断返回。
 - 超时**不**自动 cancel；显式 `cancel` 才 best-effort 发 `chat.cancel`（4s 超时，4xx 视为 unsupported），无论 RPC 成败本地都 `cancelled`。不调用 `delete_turn`，不删除已发消息。
+- 终态转换的赢家会检查最后一次成功观察到的审批卡：仅当卡片明确 `status=pending` 且 `state=pending`、未过期、按**精确 round** 或 **Option C 的 `session_single_pending`** 绑定、且本地未提交时，才计入 `candidates` 并额外写一条 `muse.chat.approval_orphaned`。`association=session` 但 `message_mismatch`/`tool_call_mismatch`/未满足本轮时间窗的 `session_only` 属于“同会话待核对”，单列 `same_session_review`，不冒充本轮候选；只有 review 卡时仍会写该审计（`candidates=0`）供人工核对；`unassociated` 不计入。文案只声称“最后一次观察为 pending，当前上游状态未知”，不断言仍在 Muse 待处理。
+- 分类在赢得终态转换时固定（`finish` 内、同一把 job 锁下），额外的孤儿审计写库异步执行，**不在 `releaseChat`/`job.done` 路径上**：SQLite 忙或写失败只记日志/计数，不会让成员等下一次聊天，也不会因为等库期间审批过期而漏报。可用 `muse_approval_orphan_notify=false` 单独关闭该提醒，`muse.chat.timeout` 审计不受影响。
+- 告警只扫描控制台审批投影（上限 100 张）：detail 记录 `scanned`/`cap`/`coverage=complete|capped`。`coverage=capped` 表示已达到投影上限，按 `approval_id` 排序靠后的卡可能未被扫描，需要到成员 Muse 复核完整列表。
 - 媒体：只返回回复事件自带附件元数据；不等待/不下载后到的 media，不追 presentation。
 
 ## 并发、lease 与限流
@@ -101,7 +104,7 @@ preparing → sending → confirming → waiting → replied
 - 逐条决策端点 `POST /admin/muse/chat/{chat_id}/approvals/{approval_id}/decide`，控制台发给 relay 的 body 只有单字段 `decision=deny|allow_once|allow_always`（其他字段 400 `unknown_field`；`allow_session`/`allow_today`/`deny_always` 仍 400 `invalid_decision`）。relay 发给 Muse 的内部 body 是两字段 `{"approval_id":"…","decision":"…"}`；控制台不发送 `approval_id` 或 scope。`allow_once` 不再要求 `turn_grant_eligible`（该字段是上游关于轮次级放行的提示，不是 `decision_options` 的可用性开关；2026-11-29 的审批 35127739 在 `turn_grant_eligible=false` 时原生卡片仍提供 Allow once）；`allow_always` 是用户 2026-11-29 10:54 明确拍板的持久站点授权，只有新鲜 `decision_options` 中该 option 的 `label.kind=allow_always_scoped` 且 `label.scope=destination_domain`、并且卡片可决策时才提供/准入；裸字符串、缺 label 或其他 scope 一律 fail closed。准入要求精确轮次绑定或通过 Option C 的会话级绑定（见上一条），只有 job `waiting` 才准入（否则 409 `chat_not_waiting`），并钉住校验过的 session/sid 贯穿列表拉取与决策；服务端重新拉列表校验状态/关联/eligibility；`approval_enabled=0` 403；过期 409 `approval_expired`；同一审批在确认结束前再次提交 409 `approval_conflict`，请求仍在途 409 `already_deciding`。最终开关复查 + 决策审计 + 上游调用与撤销/重新授权/peer 换绑串行化。
 - 审计顺序：决策前 `muse.chat.approval_deciding`（写失败阻断发送），决策后 `muse.chat.approval_decided`；只存元数据（approval_id/chat_id/peer/decision/binding/result）。`allow_always` 现在按用户明确授权提供并准入（旧 D8 禁令已于 2026-11-29 被推翻），仅在上游列出且该 option 的 label 验证为 `allow_always_scoped`/`destination_domain` 时出现。
 - 卡片只投影严格 allowlist 的 scope 键；不再透传上游 `display`/`display_name` 自由文本。审批自身 `request_expires_at_ms` 过期时卡片为只读 `expired` 状态。
-- 2xx 只算 `submitted`；确认器在 30s 内复查状态与 history，才进入 `confirmed`/`unconfirmed`。job 终态卡片冻结为“对话已结束等待，审批仍在 Muse 待处理”。
+- 2xx 只算 `submitted`；确认器在 30s 内复查状态与 history，才进入 `confirmed`/`unconfirmed`。卡片同屏显示“中继可处理至”（job 预算截止）和“Muse 审批到期”（上游绝对到期）两个互不相同的时钟；首次可决策提示一次，临近 Muse 到期再提醒一次。job 终态卡片冻结，文案为“中继已停止等待。上次查看时此审批待处理，请到成员 Muse 核对；不要连续重发”，不再断言审批仍在 Muse 待处理。
 
 ## 审批探针（隐藏）
 

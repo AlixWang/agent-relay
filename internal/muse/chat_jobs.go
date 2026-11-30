@@ -49,6 +49,44 @@ const (
 
 var chatSessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 
+// chatReservedSessionID is not a side-chat id: an empty session_id selects
+// the member main chat. The literal used to pass the character pattern and
+// fail later in chat.history, so StartChat and ChatThread share this check.
+const chatReservedSessionID = "main"
+
+// normalizeExternalChatSessionID is the single contract for operator-supplied
+// session ids. Empty means main chat; a literal "main" is rejected explicitly
+// instead of being silently rewritten to the main chat; other values must
+// match the side-chat pattern.
+func normalizeExternalChatSessionID(raw string) (string, *ChatAdmissionError) {
+	sessionID := strings.TrimSpace(raw)
+	if sessionID == chatReservedSessionID {
+		return "", admissionErr(400, "reserved_session_id", 0)
+	}
+	if sessionID != "" && !chatSessionIDPattern.MatchString(sessionID) {
+		return "", admissionErr(400, "invalid_session_id", 0)
+	}
+	return sessionID, nil
+}
+
+// auditChatSessionRejected keeps an admission failure for diagnosis without
+// carrying the raw rejected value. "sent=no" is the definitive local fact and
+// must not be confused with a prior delivery_unknown.
+func (s *Service) auditChatSessionRejected(peerID, sessionClass, code, actor string) {
+	if s == nil || s.st == nil {
+		return
+	}
+	actor = strings.TrimSpace(actor)
+	if actor == "" {
+		actor = "admin"
+	}
+	detail := fmt.Sprintf("peer=%s session=%s stage=admission error_class=%s sent=no",
+		chatAuditValue(peerID), chatAuditValue(sessionClass), chatAuditValue(code))
+	if err := s.st.AppendAudit(actor, "muse.chat.rejected", truncate(detail, chatAuditDetail), s.now().Unix()); err != nil {
+		log.Printf("muse chat: rejection audit failed peer=%s error_class=%s: %v", chatAuditValue(peerID), code, err)
+	}
+}
+
 // ChatError is the safe error shape in a job snapshot. It carries codes,
 // stages and retry hints only; upstream bodies never reach it.
 type ChatError struct {
@@ -117,6 +155,9 @@ type ChatJobView struct {
 	// Approvals is the metadata-only snapshot collected while this job is
 	// waiting. It is never persisted and never carries payload/text or full file paths.
 	Approvals []ChatApprovalView `json:"approvals"`
+	// ApprovalsObservedAtMS is the last successful approval-list read. Zero
+	// means "never read successfully", not "read an empty list".
+	ApprovalsObservedAtMS int64 `json:"approvals_observed_at_ms"`
 }
 
 // ChatStatusView is the settings/status payload (design §5.1).
@@ -186,6 +227,22 @@ type ChatJob struct {
 	roundToolCallIDs map[string]bool
 	roundAmbiguous   bool
 	approvals        []ChatApprovalView
+	// approvalDispatched marks cards whose decide frame was written but whose
+	// result has not been observed yet. It is set under job.mu before the
+	// write-side lock is released, so a terminal transition racing the POST
+	// cannot classify the card as "never submitted".
+	approvalDispatched map[string]bool
+	// approvalsObservedAtMS is the last successful /approvals list read,
+	// including an empty list. Zero means no read ever succeeded.
+	approvalsObservedAtMS int64
+	// approvalOrphanWarned makes the terminal orphan notification once-per-job
+	// even if auditOutcome were ever called again.
+	approvalOrphanWarned bool
+	// approvalOrphanCaptured/report freeze the terminal classification at the
+	// winning finish() call, so a slow audit write cannot let a candidate
+	// expire after the job actually ended.
+	approvalOrphanCaptured bool
+	approvalOrphanReport   chatApprovalOrphanReport
 
 	session chatSession
 	cancel  context.CancelFunc
@@ -226,9 +283,14 @@ func (s *Service) StartChat(ctx context.Context, req ChatStartRequest) (*ChatJob
 	if peerID == "" {
 		return nil, admissionErr(400, "unknown_member", 0)
 	}
-	sessionID := strings.TrimSpace(req.SessionID)
-	if sessionID != "" && !chatSessionIDPattern.MatchString(sessionID) {
-		return nil, admissionErr(400, "invalid_session_id", 0)
+	sessionID, sessionErr := normalizeExternalChatSessionID(req.SessionID)
+	if sessionErr != nil {
+		sessionClass := "invalid"
+		if sessionErr.Code == "reserved_session_id" {
+			sessionClass = "reserved_main"
+		}
+		s.auditChatSessionRejected(peerID, sessionClass, sessionErr.Code, req.Actor)
+		return nil, sessionErr
 	}
 	budget, block, _, err := s.chatRequestLimits(req)
 	if err != nil {
@@ -668,8 +730,8 @@ func (s *Service) stopChat(job *ChatJob, actor string, sendCancel bool) (*ChatJo
 		Cancel: result,
 		Actor:  actor,
 	}
-	if job.finish(out, now) {
-		s.auditOutcome(job, out, now)
+	if applied, ok := job.finish(out, now); ok {
+		s.auditOutcome(job, applied, now)
 		s.recordChatStatus(job, now)
 	}
 	return job.view(false), true
@@ -725,17 +787,20 @@ func (s *Service) runChatWorker(ctx context.Context, job *ChatJob) {
 	if job.cancelRequested() {
 		out := chatOutcome{Status: ChatStatusCancelled,
 			Error: &ChatError{Code: "muse_cancelled", Class: "cancel"}}
-		if job.finish(out, s.now().Unix()) {
-			s.auditOutcome(job, out, s.now().Unix())
+		now := s.now().Unix()
+		if applied, ok := job.finish(out, now); ok {
+			s.auditOutcome(job, applied, now)
 		}
 		return
 	}
 	out := s.driveChat(ctx, job)
-	if !job.finish(out, s.now().Unix()) {
+	now := s.now().Unix()
+	applied, ok := job.finish(out, now)
+	if !ok {
 		return
 	}
-	s.auditOutcome(job, out, s.now().Unix())
-	s.recordChatStatus(job, s.now().Unix())
+	s.auditOutcome(job, applied, now)
+	s.recordChatStatus(job, now)
 }
 
 func (s *Service) openChatSession(ctx context.Context, accountID string) (chatSession, error) {
@@ -1146,10 +1211,11 @@ func (s *Service) auditOutcome(job *ChatJob, o chatOutcome, now int64) {
 		if o.PollStats.LastSeqAdvanced {
 			advanced = "yes"
 		}
-		detail = fmt.Sprintf("chat=%s partial=%s last_seq=%d elapsed_ms=%d polls=%d history_reads=%d history_errors=%d new_event_polls=%d last_seq_advanced=%s assistant_events=%d draft_events=%d",
+		detail = fmt.Sprintf("chat=%s partial=%s last_seq=%d elapsed_ms=%d polls=%d history_reads=%d history_errors=%d new_event_polls=%d last_seq_advanced=%s assistant_events=%d draft_events=%d approvals_observed_at_ms=%d approvals=%d",
 			chatAuditValue(job.ID), partial, job.LastSeqValue(), elapsedMS(job, now), job.PollsValue(),
 			o.PollStats.HistoryReads, o.PollStats.HistoryErrors, o.PollStats.NewEventPolls,
-			advanced, o.PollStats.AssistantEvents, o.PollStats.DraftEvents)
+			advanced, o.PollStats.AssistantEvents, o.PollStats.DraftEvents,
+			job.approvalsObservedValue(), job.approvalCountValue())
 	case ChatStatusDeliveryUnknown:
 		action = "muse.chat.delivery_unknown"
 		echo := "no"
@@ -1205,6 +1271,26 @@ func (s *Service) auditOutcome(job *ChatJob, o chatOutcome, now int64) {
 	if err := s.st.AppendAudit(actor, action, truncate(detail, chatAuditDetail), now); err != nil {
 		log.Printf("muse chat: audit %s failed for %s: %v", action, job.ID, err)
 	}
+	// The caller reached this point only after winning the terminal
+	// transition (finish returned true). The classification was frozen at that
+	// transition; the extra audit row is written off the release path so a
+	// busy SQLite store cannot keep the lease or job.done hostage.
+	if isChatTerminal(o.Status) {
+		s.queueApprovalOrphanAudit(job, o.Status)
+	}
+}
+
+// queueApprovalOrphanAudit runs the P0 warning write in the background. The
+// worker's defer (releaseChat + close(job.done)) must never wait for it.
+func (s *Service) queueApprovalOrphanAudit(job *ChatJob, terminal string) {
+	if s == nil || job == nil || s.opts.DisableApprovalOrphanNotify {
+		return
+	}
+	s.approvalOrphanAudits.Add(1)
+	go func() {
+		defer s.approvalOrphanAudits.Done()
+		s.maybeAuditApprovalOrphan(job, terminal)
+	}()
 }
 
 func (s *Service) recordChatStatus(job *ChatJob, now int64) {
@@ -1504,8 +1590,8 @@ func (j *ChatJob) view(duplicate bool) *ChatJobView {
 	defer j.mu.Unlock()
 	v := &ChatJobView{
 		ChatID: j.ID, Status: j.Status, PeerID: j.PeerID, AccountID: j.AccountID,
-		Approvals: j.approvalViewsLocked(),
-		Session:   j.Session, Visibility: j.Visibility, BudgetSecs: int(j.Budget / time.Second),
+		Approvals: j.approvalViewsLocked(), ApprovalsObservedAtMS: j.approvalsObservedAtMS,
+		Session: j.Session, Visibility: j.Visibility, BudgetSecs: int(j.Budget / time.Second),
 		BaselineSeq: j.Baseline, UserSeq: j.UserSeq, SentAt: j.SentAt,
 		ConfirmedAt: j.Confirm, DeadlineAt: j.Deadline,
 		Reply: j.Reply, Confidence: j.Conf, Warnings: append([]string(nil), j.Warnings...),
@@ -1522,11 +1608,21 @@ func (j *ChatJob) view(duplicate bool) *ChatJobView {
 	return v
 }
 
-func (j *ChatJob) finish(o chatOutcome, now int64) bool {
+// finish applies the first terminal transition and reports the outcome that
+// was actually committed. The returned outcome can differ from the argument:
+// when Canceled was already set (stopChat/kill switch), a timeout/replied
+// outcome is rewritten to cancelled, and the caller auditing the job must use
+// the committed value rather than the losing request's intent.
+//
+// The approval-orphan classification is frozen here, under the same lock that
+// wins the transition. The audit write happens later (off the release path),
+// but it must describe the moment the job ended, not the moment SQLite became
+// available.
+func (j *ChatJob) finish(o chatOutcome, now int64) (chatOutcome, bool) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if isChatTerminal(j.Status) {
-		return false
+		return chatOutcome{}, false
 	}
 	if j.Canceled {
 		o = chatOutcome{Status: ChatStatusCancelled, Cancel: firstNonEmpty(o.Cancel, j.Cancel),
@@ -1541,7 +1637,21 @@ func (j *ChatJob) finish(o chatOutcome, now int64) bool {
 	j.Err = o.Error
 	j.Cancel = firstNonEmpty(o.Cancel, j.Cancel)
 	j.Updated = now
-	return true
+	if isChatTerminal(o.Status) {
+		j.captureApprovalOrphanLocked(now * 1000)
+	}
+	return o, true
+}
+
+// captureApprovalOrphanLocked freezes the terminal candidate set at the winning
+// transition. It must be called with job.mu held.
+func (j *ChatJob) captureApprovalOrphanLocked(nowMS int64) {
+	if j.approvalOrphanCaptured {
+		return
+	}
+	j.approvalOrphanCaptured = true
+	j.approvalOrphanReport = classifyApprovalOrphans(
+		j.approvalOrphanViewsLocked(), j.approvalsObservedAtMS, nowMS)
 }
 
 func (j *ChatJob) advance(status string, now int64) {
@@ -1700,6 +1810,16 @@ func (j *ChatJob) LastSeqValue() int64  { j.mu.Lock(); defer j.mu.Unlock(); retu
 func (j *ChatJob) PollsValue() int      { j.mu.Lock(); defer j.mu.Unlock(); return j.Polls }
 func (j *ChatJob) userDuplicated() bool { j.mu.Lock(); defer j.mu.Unlock(); return j.DupUser }
 func (j *ChatJob) ConfirmAt() int64     { j.mu.Lock(); defer j.mu.Unlock(); return j.Confirm }
+func (j *ChatJob) approvalsObservedValue() int64 {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.approvalsObservedAtMS
+}
+func (j *ChatJob) approvalCountValue() int {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return len(j.approvals)
+}
 
 func (j *ChatJob) statusValue() string {
 	j.mu.Lock()

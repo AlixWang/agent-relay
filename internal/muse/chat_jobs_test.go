@@ -851,3 +851,39 @@ func TestChatDeployGateBlocksRuntimeEnable(t *testing.T) {
 		t.Fatalf("deploy gate: %+v", ce)
 	}
 }
+
+// P2: the reserved literal is rejected during admission, before any session
+// is opened or job is created, and the rejection is audited as "sent=no".
+func TestReservedMainRejectedBeforeOpeningSession(t *testing.T) {
+	env := newChatTestEnv(t)
+	gw := &fakeChatGateway{}
+	env.svc.chatOpen = gw
+	_, err := env.svc.StartChat(context.Background(), ChatStartRequest{
+		PeerID: "alice", Text: "hello muse", SessionID: "main",
+	})
+	if err == nil {
+		t.Fatal("literal main was accepted")
+	}
+	ce, code := chatAdmissionCode(t, err)
+	if code != "reserved_session_id" || ce.Status != 400 {
+		t.Fatalf("reserved main admission: code=%q status=%d", code, ce.Status)
+	}
+	if gw.openCount() != 0 {
+		t.Fatalf("session opened before rejecting literal main: %d", gw.openCount())
+	}
+	env.svc.chatMu.Lock()
+	jobs, active := len(env.svc.chatJobs), len(env.svc.chatActive)
+	env.svc.chatMu.Unlock()
+	if jobs != 0 || active != 0 {
+		t.Fatalf("literal main created a job/lease: jobs=%d active=%d", jobs, active)
+	}
+	rows, aerr := env.st.ListAudit("", "muse.chat.rejected", 0, 10)
+	if aerr != nil || len(rows) != 1 {
+		t.Fatalf("rejection audit rows=%d err=%v", len(rows), aerr)
+	}
+	if !strings.Contains(rows[0].Detail, "sent=no") ||
+		!strings.Contains(rows[0].Detail, "error_class=reserved_session_id") ||
+		!strings.Contains(rows[0].Detail, "session=reserved_main") {
+		t.Fatalf("rejection audit detail: %q", rows[0].Detail)
+	}
+}

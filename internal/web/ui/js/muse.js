@@ -23,10 +23,18 @@ export const museState = {
   chatSession: '',
   chatJob: null,
   chatTimer: null,
+  chatClockTimer: null,
   chatLoading: false,
   chatError: '',
   chatLoadToken: 0,
   chatPollToken: 0,
+  // Incremented on every muse-chat route entry and on leaving it. A deferred
+  // continuation (route entry, thread load, clock tick) compares its captured
+  // generation against this value; a mismatch means the operator has already
+  // moved on and the continuation must not write state, render, or start a
+  // timer. Without it, a slow refresh could resurrect the 1s clock after
+  // stopMuseChat() had already cleared it.
+  chatRouteGen: 0,
   chatSending: false,
   // Incremental-render bookkeeping for #mchatStream: the markup that is
   // currently on screen and the job ids it already showed. The poll tick runs
@@ -39,6 +47,10 @@ export const museState = {
   // per approval id. Server state lives in job.approvals from the thread view.
   chatApprovalBusy: {},
   chatApprovalError: {},
+  // Once-per-approval notices: first time the card became decidable, and the
+  // one near-expiry reminder. Both are local to this page session.
+  chatApprovalAnnounced: {},
+  chatApprovalNearWarned: {},
 };
 
 const MUSE_ACCOUNTS = '/admin/muse/accounts';
@@ -54,6 +66,14 @@ export function museChatContextMatches(snapshot, state = museState) {
     snapshot.peer === state.chatPeer && snapshot.session === state.chatSession;
 }
 
+// museChatRouteCurrent is the generation check shared by every deferred
+// muse-chat continuation. Both halves matter: a newer entry/leave bumps the
+// generation, while currentRoute catches the window between the leave handler
+// and the router actually settling on the next route.
+function museChatRouteCurrent(routeGen) {
+  return routeGen === museState.chatRouteGen && currentRoute === 'muse-chat';
+}
+
 const CHAT_ACTIVE = new Set(['preparing', 'sending', 'confirming', 'waiting']);
 const CHAT_TEXT_MAX = 4000;
 // The panel preselects the server ceiling: Muse agent turns routinely run
@@ -63,6 +83,27 @@ const CHAT_BUDGET_DEFAULT = 300;
 const CHAT_BUDGET_MIN = 30;
 const CHAT_BUDGET_MAX = 300;
 const CHAT_SESSION_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+// "main" is not a side-chat id: the empty value already selects the member main
+// chat. Keep one shared check for the dropdown, the manual input and send.
+export const CHAT_RESERVED_SESSION = 'main';
+export const CHAT_RESERVED_SESSION_TEXT = '主聊天请选择主聊天项，side chat 请填实际 ID。';
+// Show the near-expiry reminder once the approval has five minutes left. The
+// relay job budget (normally 180-300s) usually ends first; this reminder is
+// specifically about the upstream approval clock, not the job deadline.
+export const APPROVAL_NEAR_EXPIRY_SEC = 300;
+
+export function isReservedChatSession(session) {
+  return String(session || '').trim() === CHAT_RESERVED_SESSION;
+}
+
+export function museApprovalNearExpiry(expiresAtMS, nowSec = Math.floor(Date.now() / 1000),
+  windowSec = APPROVAL_NEAR_EXPIRY_SEC) {
+  const expires = Number(expiresAtMS || 0);
+  const now = Number(nowSec || 0);
+  if (!Number.isFinite(expires) || expires <= 0 || !Number.isFinite(now)) return false;
+  const left = expires / 1000 - now;
+  return left > 0 && left <= windowSec;
+}
 
 export function museChatReady() {
   const s = museState.chatStatus;
@@ -407,7 +448,12 @@ function renderMuse() {
   renderStatus();
 }
 
-export async function refreshMuse() {
+// refreshMuse(opts) accepts an optional { stillCurrent } predicate. Callers that
+// can be superseded (the muse-chat route entry) pass their generation check in
+// so a response that lands after the operator already moved on is discarded
+// whole: no state write, no render, no timer. Checking only after the returned
+// promise resolves is too late — by then accounts/chatStatus are overwritten.
+export async function refreshMuse({ stillCurrent = null } = {}) {
   const table = $('museTable');
   if (!table) return false;
   const tbody = table.querySelector('tbody');
@@ -416,6 +462,7 @@ export async function refreshMuse() {
   }
   try {
     const r = await api(MUSE_ACCOUNTS);
+    if (stillCurrent && !stillCurrent()) return false;
     museState.accounts = r.accounts || [];
     museState.facets = r.facets || {};
     museState.status = r.status || null;
@@ -426,6 +473,7 @@ export async function refreshMuse() {
     if (currentRoute === 'muse') startMuseTimer();
     return true;
   } catch (err) {
+    if (stillCurrent && !stillCurrent()) return false;
     if (err.status === 401) {
       stopMuseTimer();
       return false;
@@ -733,6 +781,7 @@ const CHAT_CODE_TEXT = {
   muse_reply_timeout: '等待回复超时；没有自动取消 Muse 侧生成。',
   muse_reply_unknown: '回复状态未知：请去 Muse 核对。',
   muse_history_reset: '会话历史出现回退，已停止等待。',
+  reserved_session_id: '本次未发送：主聊天请选择主聊天项，side chat 请填实际 ID。',
   muse_audit_unavailable: '审计写入失败，本次未发送。',
   unknown_session: '指定的 side chat 不存在；直接对话不会新建会话。',
   muse_cancelled: '已取消本地等待；已经发出的消息不会删除。',
@@ -753,7 +802,7 @@ const CHAT_CODE_TEXT = {
   muse_approval_failed: '上游拒绝了本次决策请求，未生效。',
   muse_approval_unknown: '决策传输失败，状态未知；请去 Muse 核对，不要重复提交。',
   muse_approval_unavailable: '暂时读不到审批列表，无法确认当前状态。',
-  muse_approval_frozen: '对话已结束等待，审批仍在 Muse 待处理。',
+  muse_approval_frozen: '中继已停止等待。上次查看时此审批待处理，当前上游状态未知；请到成员 Muse 核对，不要连续重发。',
 };
 
 export function museChatCodeText(code) {
@@ -803,6 +852,15 @@ function showChatError(msg) {
     el.textContent = msg || '';
     el.hidden = !msg;
   }
+}
+
+// The manual session field lives inside #mchatSettings. Its errors belong in
+// the dialog, not behind it on the conversation page.
+function showChatSettingsError(msg) {
+  const el = $('mchatSettingsErr');
+  if (!el) return;
+  el.textContent = msg || '';
+  el.hidden = !msg;
 }
 
 function threadJobFromView(v, text = '') {
@@ -860,7 +918,7 @@ function renderChatReply(reply) {
 }
 
 // chatStatusLine renders the clock-free part of the status line. The remaining
-// seconds live in a placeholder span that refreshChatLiveText fills in after
+// seconds live in a placeholder span that patchMuseChatLiveText fills in after
 // the markup is (or is not) written: if the seconds were part of the markup,
 // every tick would change the HTML and force a full re-render.
 function chatStatusLine(job) {
@@ -928,6 +986,9 @@ function approvalAssociation(a) {
 }
 
 function approvalStateText(a) {
+  if (a && a.submission_dispatched && (!a.state || a.state === 'pending')) {
+    return { tone: 'info', text: '决策已发出，等待上游结果（结果待确认）；不要重复提交。' };
+  }
   switch (a && a.state) {
     case 'submitted': return { tone: 'info', text: '决策已提交，等待确认…' };
     case 'confirmed': return { tone: 'ok', text: '决策已确认生效（agent 已继续）。' };
@@ -970,6 +1031,26 @@ export function museApprovalCardHTML(a, job) {
   const expiry = expires
     ? `<span class="mchat-approval-expiry" data-approval-expires="${expires}"></span>`
     : '<span class="muted xs">上游未提供</span>';
+  // Two independent clocks: the relay job stops waiting at deadline_at, while
+  // the upstream approval can remain pending until request_expires_at_ms.
+  const relayDeadline = Number((job && job.deadline_at) || 0);
+  const relayDeadlineText = relayDeadline
+    ? `<span class="mchat-approval-deadline" data-approval-relay-deadline="${relayDeadline}"></span>`
+    : '<span class="muted xs">未知</span>';
+  const firstActionable = Number((a && a.first_actionable_at_ms) || 0);
+  const lastObserved = Number((a && a.last_observed_at_ms) || 0);
+  const firstNotice = !frozen && a.actionable && !a.submission_dispatched && firstActionable
+    ? `<p class="mchat-approval-first-actionable" data-approval-first-actionable="${firstActionable}">此审批自 ${esc(fmtTime(Math.floor(firstActionable / 1000)))} 起可在此决策；请在“中继可处理至”之前提交。</p>`
+    : '';
+  // The near-expiry reminder is only meaningful for a card the operator can
+  // still act on: pending, associated and decidable. Submitted / confirmed /
+  // session-review-only cards must not tell the operator to "go check Muse"
+  // under this banner.
+  const nearEligible = !frozen && state === 'pending' && !!a.actionable &&
+    !a.submission_dispatched && (a.association === 'round' || a.association === 'session');
+  const nearNotice = nearEligible
+    ? '<p class="mchat-approval-near" data-approval-near hidden>审批临近 Muse 到期（<span data-approval-near-left></span>），到期后只能去成员 Muse 核对。</p>'
+    : '';
   const scopeKeys = (a && a.scope_keys) || [];
   const scope = scopeKeys.length
     ? `<details class="mchat-approval-details"><summary>scope 键（${scopeKeys.length}）</summary><code>${scopeKeys.map(esc).join(' · ')}</code></details>`
@@ -982,7 +1063,7 @@ export function museApprovalCardHTML(a, job) {
   // needs its server-computed per-option flag, so an absent option never
   // becomes a button.
   const options = ((a && a.decision_options) || []).filter((k) => k === 'deny' || k === 'allow_once' || k === 'allow_always');
-  const eligible = !!(a && a.actionable) && !frozen && state === 'pending';
+  const eligible = !!(a && a.actionable) && !frozen && state === 'pending' && !a.submission_dispatched;
   const deny = eligible && options.includes('deny') && !!a.deny && !!a.turn_deny_eligible;
   // turn_grant_eligible is NOT a gate for allow_once: it is an upstream hint
   // about turn-level grant bookkeeping, not an availability flag for the
@@ -1003,19 +1084,27 @@ export function museApprovalCardHTML(a, job) {
   let readOnly = '';
   if (!buttons.length) {
     if (state !== 'pending') readOnly = '该审批当前不可重复决策。';
+    else if (a.submission_dispatched) readOnly = '决策已发出，等待上游结果（结果待确认）；不要重复提交。';
     else if (frozen) readOnly = '对话已结束等待，卡片只读。';
     else if (a.association === 'session') readOnly = '仅同会话关联（非工具级），当前不可在这里决策；请去 Muse 处理。';
     else if (a.association !== 'round') readOnly = '未关联本轮次，不能在这里决策；请去 Muse 处理。';
     else readOnly = '当前 eligibility 不允许在这里决策；请去 Muse 处理。';
   }
   const frozenLine = frozen
-    ? '<p class="mchat-approval-frozen"><b>对话已结束等待，审批仍在 Muse 待处理</b>；卡片已冻结，不会再轮询，也不会自动取消上游审批。</p>'
+    ? (state === 'pending'
+      ? (a.submission_dispatched
+        ? '<p class="mchat-approval-frozen"><b>中继已停止等待；此卡的决策已发出，但结果未确认。请到成员 Muse 核对，不要重复提交。</b></p>'
+        : `<p class="mchat-approval-frozen"><b>中继已停止等待。上次查看时此审批待处理，请到成员 Muse 核对；不要连续重发。</b><br><span>告警：最后一次观察为 pending，当前上游状态未知。</span>${lastObserved ? `（最后一次成功观察：${esc(fmtTime(Math.floor(lastObserved / 1000)))}）` : '（本进程尚未成功读取过审批列表。）'} 卡片已冻结，不会再轮询，也不会自动取消上游审批。</p>`)
+      : '<p class="mchat-approval-frozen">中继已停止等待；卡片只读，最终状态以成员 Muse 为准。</p>')
     : '';
   return `<article class="mchat-approval-card" data-approval-id="${esc(id)}">
     <div class="mchat-approval-head">
       <div><span class="mchat-approval-source">${esc('Muse 运行时审批（sentinel）')}</span>
         <span class="badge ${assoc.cls}">${esc(assoc.label)}</span></div>
-      <span class="muted xs">审批过期 ${expiry}</span>
+    </div>
+    <div class="mchat-approval-deadlines">
+      <span>中继可处理至 ${relayDeadlineText}</span>
+      <span>Muse 审批到期 ${expiry}</span>
     </div>
     <div class="mchat-approval-action">${esc(approvalActionText(a))}</div>
     <div class="mchat-approval-meta"><span>成员 / 账号</span><code>${esc(museState.chatPeer || '')} · ${esc((job && job.account_id) || '—')}</code></div>
@@ -1023,6 +1112,8 @@ export function museApprovalCardHTML(a, job) {
     <p class="mchat-approval-notice">你正在代替成员 <b>${esc(museState.chatPeer || '')}</b> 对其 Muse 账号中的审批做决定；提交后会写入审计（actor=admin，无法区分具体操作员），是否生效仍需 Muse 确认。</p>
     ${stateLine ? `<p class="mchat-approval-state ${stateLine.tone}">${esc(stateLine.text)}</p>` : ''}
     ${sessionBindingNote}
+    ${firstNotice}
+    ${nearNotice}
     ${frozenLine}
     ${buttons.length ? `<div class="mchat-approval-actions">${buttons.join('')}</div>` : `<p class="muted xs">${esc(readOnly)}</p>`}
     ${err ? `<p class="alert alert-bad xs mchat-approval-error">${esc(err)}</p>` : ''}
@@ -1031,7 +1122,7 @@ export function museApprovalCardHTML(a, job) {
       ${scope}
       <a href="https://muse.ai" target="_blank" rel="noopener">去 Muse 点</a>
     </div>
-    <p class="muted xs">对话剩余等待预算见该条消息的状态行；审批过期时间与 job 预算分开计算。</p>
+    <p class="muted xs">“中继可处理至”是本地 job 等待截止；“Muse 审批到期”是上游审批自身的绝对到期时间，两者分开计算。</p>
   </article>`;
 }
 
@@ -1076,11 +1167,20 @@ export function museChatJobHTML(job, isNew = false) {
   return html;
 }
 
-// refreshChatLiveText fills the placeholders museChatJobHTML leaves behind:
+// patchMuseChatLiveText fills the placeholders museChatJobHTML leaves behind:
 // the per-second countdown and the streamed draft text. Both are plain
 // textContent writes, so a tick repaints a few characters instead of the
 // whole thread.
-function refreshChatLiveText(stream, jobs, nowSec) {
+//
+// It is exported because the page clock (startMuseChatClock) keeps calling it
+// after the network poll stopped: a terminal job freezes the card but not the
+// upstream approval's absolute expiry, which must keep counting down in place.
+// The page clock's tick is the only production caller. The poll render writes
+// structure only; after a structural replacement it asks that same tick for one
+// synchronous pass (requestMuseChatLiveTick), so a placeholder cannot be
+// patched twice with different `now` values in one tick.
+export function patchMuseChatLiveText(stream, jobs, nowSec) {
+  if (!stream) return;
   const byId = new Map((jobs || []).map((j) => [j.chat_id, j]));
   stream.querySelectorAll('.mchat-countdown').forEach((el) => {
     const text = museChatCountdown(Number(el.dataset.deadline || 0), nowSec);
@@ -1092,25 +1192,117 @@ function refreshChatLiveText(stream, jobs, nowSec) {
     const target = el.querySelector('.mchat-draft-text') || el;
     if (target.textContent !== text) target.textContent = text;
   });
-  stream.querySelectorAll('[data-approval-expires]').forEach((el) => {
-    const expires = Number(el.dataset.approvalExpires || 0);
-    const text = museApprovalCountdown(expires, nowSec);
-    if (el.textContent !== text) el.textContent = text;
+  stream.querySelectorAll('.mchat-approval-card').forEach((card) => {
+    const expires = Number(card.querySelector('[data-approval-expires]')?.dataset.approvalExpires || 0);
+    const relay = Number(card.querySelector('[data-approval-relay-deadline]')?.dataset.approvalRelayDeadline || 0);
+    const id = card.dataset.approvalId || '';
+    const expiryEl = card.querySelector('[data-approval-expires]');
+    if (expiryEl) {
+      const text = museApprovalCountdown(expires, nowSec);
+      if (expiryEl.textContent !== text) expiryEl.textContent = text;
+    }
+    const relayEl = card.querySelector('[data-approval-relay-deadline]');
+    if (relayEl) {
+      // job.deadline_at is Unix SECONDS; museApprovalCountdown consumes
+      // milliseconds. Convert explicitly, otherwise a job with 100s left is
+      // rendered as "已过期".
+      const text = relay > 0 && nowSec >= relay ? '已停止等待' : museApprovalCountdown(relay * 1000, nowSec);
+      if (relayEl.textContent !== text) relayEl.textContent = text;
+    }
     // Expiry is enforced on the wire and re-checked by the server; this only
     // stops a cached, already-expired card from offering enabled buttons
-    // between polls.
-    if (museApprovalCardExpired({ request_expires_at_ms: expires }, nowSec * 1000)) {
-      const card = el.closest('.mchat-approval-card');
-      if (card) card.querySelectorAll('button[data-approval-act]').forEach((btn) => { btn.disabled = true; });
+    // between polls. Busy state is deliberately not part of the job signature:
+    // disable the just-clicked buttons in place instead of forcing a full
+    // thread rewrite that could drop selection/scroll position.
+    const expired = expires > 0 && nowSec * 1000 >= expires;
+    const buttons = [...card.querySelectorAll('button[data-approval-act]')];
+    buttons.forEach((btn) => {
+      btn.disabled = !!museState.chatApprovalBusy[btn.dataset.approvalId || id] || expired;
+    });
+    // The reminder is about the upstream approval clock, not the (usually
+    // shorter) relay job deadline. Only cards that render the near-expiry
+    // banner (pending + associated + decidable) reach this block; show it once
+    // per approval for the whole tab session.
+    const near = card.querySelector('[data-approval-near]');
+    if (near) {
+      const left = Math.round(expires / 1000 - nowSec);
+      const show = expires > 0 && left > 0 && left <= APPROVAL_NEAR_EXPIRY_SEC;
+      near.hidden = !show;
+      const leftEl = near.querySelector('[data-approval-near-left]');
+      if (leftEl) leftEl.textContent = left >= 60 ? Math.floor(left / 60) + ' 分钟' : left + 's';
+      if (show && !museState.chatApprovalNearWarned[id]) {
+        museState.chatApprovalNearWarned[id] = true;
+        toast(`审批临近 Muse 到期（约 ${left >= 60 ? Math.floor(left / 60) + ' 分钟' : left + 's'}）；中继可能停止等待，请到成员 Muse 核对，不要连续重发。`, 'warn', 8000);
+      }
+    }
+    // First decidable moment: one toast per approval, plus the persistent line
+    // already rendered in the card. An existing button is not enough: it must
+    // still be enabled after this tick's expiry/busy pass.
+    const firstEl = card.querySelector('[data-approval-first-actionable]');
+    const first = Number(firstEl?.dataset.approvalFirstActionable || 0);
+    const usable = buttons.some((b) => !b.disabled);
+    if (first > 0 && usable && !museState.chatApprovalAnnounced[id]) {
+      museState.chatApprovalAnnounced[id] = true;
+      const relayText = relay > 0 ? fmtTime(relay) : '未知';
+      const expiryText = expires > 0 ? fmtTime(Math.floor(expires / 1000)) : '未知';
+      toast(`审批现在可决策：中继可处理至 ${relayText}，Muse 审批到期 ${expiryText}。`, 'info', 8000);
     }
   });
-  // Busy state is deliberately not part of the job signature: disable the
-  // just-clicked buttons in place instead of forcing a full thread rewrite
-  // that could drop selection/scroll position.
-  stream.querySelectorAll('button[data-approval-act]').forEach((btn) => {
-    const id = btn.dataset.approvalId || '';
-    btn.disabled = !!museState.chatApprovalBusy[id];
-  });
+}
+
+// chatLiveTick is the running clock's own tick closure. renderMuseChatMessages
+// hands a structural replacement to this same entry (requestMuseChatLiveTick)
+// instead of calling patchMuseChatLiveText itself: there is still exactly one
+// patch path and one source of `now`, and the new nodes are filled before the
+// browser paints the frame that replaced them.
+let chatLiveTick = null;
+
+function requestMuseChatLiveTick() {
+  if (chatLiveTick) chatLiveTick();
+}
+
+// startMuseChatClock keeps the approval clocks moving independently of the
+// network poll. Before this, the only caller of the patch function was the job
+// poll, which stops on the terminal transition and left a still-valid Muse
+// expiry frozen on screen.
+//
+// It is now the single production caller of patchMuseChatLiveText: the poll
+// render writes structure only, so a poll tick and a clock tick can never patch
+// the same placeholder with different `now` values.
+//
+// routeGen is the generation captured by openMuseChatRoute and is required: a
+// future async caller must say which entry it belongs to instead of silently
+// inheriting the current one. It is checked BEFORE stopMuseChatClock() (a stale
+// start must not tear down a live valid clock) and again on every tick, so a
+// timer that somehow survives a leave (or a stale callback already queued)
+// clears itself instead of spinning until the next route switch.
+export function startMuseChatClock(routeGen) {
+  if (!museChatRouteCurrent(routeGen)) return;
+  stopMuseChatClock();
+  let timer = null;
+  const tick = () => {
+    if (!museChatRouteCurrent(routeGen)) {
+      if (timer !== null) clearInterval(timer);
+      if (museState.chatClockTimer === timer) museState.chatClockTimer = null;
+      if (chatLiveTick === tick) chatLiveTick = null;
+      return;
+    }
+    patchMuseChatLiveText($('mchatStream'), chatThreadJobs(), Math.floor(Date.now() / 1000));
+  };
+  // Paint the placeholders immediately; the network render deliberately does
+  // not patch them anymore, so the first second must not stay blank.
+  chatLiveTick = tick;
+  tick();
+  timer = setInterval(tick, 1000);
+  museState.chatClockTimer = timer;
+}
+
+export function stopMuseChatClock() {
+  chatLiveTick = null;
+  if (museState.chatClockTimer !== null) {
+    clearInterval(museState.chatClockTimer);
+    museState.chatClockTimer = null;
+  }
 }
 
 function renderMuseChatHeader() {
@@ -1132,11 +1324,15 @@ function renderMuseChatHeader() {
   }
   const sess = $('mchatSession');
   if (sess && document.activeElement !== sess) {
-    const seen = (museState.chatThread && museState.chatThread.sessions) || [];
+    // Belt and braces: the server rejects the literal reserved word, and the
+    // dropdown must never present it as an existing side chat.
+    const seen = ((museState.chatThread && museState.chatThread.sessions) || [])
+      .filter((s) => s && s !== CHAT_RESERVED_SESSION);
+    const current = isReservedChatSession(museState.chatSession) ? '' : museState.chatSession;
     const opts = ['<option value="">主聊天</option>']
-      .concat(seen.map((s) => `<option value="${esc(s)}"${s === museState.chatSession ? ' selected' : ''}>side chat · ${esc(s)}</option>`));
-    if (museState.chatSession && !seen.includes(museState.chatSession)) {
-      opts.push(`<option value="${esc(museState.chatSession)}" selected>side chat · ${esc(museState.chatSession)}</option>`);
+      .concat(seen.map((s) => `<option value="${esc(s)}"${s === current ? ' selected' : ''}>side chat · ${esc(s)}</option>`));
+    if (current && !seen.includes(current)) {
+      opts.push(`<option value="${esc(current)}" selected>side chat · ${esc(current)}</option>`);
     }
     const html = opts.join('');
     // Re-populating a <select> every poll tick closes an open dropdown and
@@ -1145,7 +1341,7 @@ function renderMuseChatHeader() {
       sess.innerHTML = html;
       sess.dataset.opts = html;
     }
-    sess.value = museState.chatSession;
+    sess.value = current;
   }
   const stop = $('mchatStop');
   if (stop) stop.hidden = !(active || (museState.chatJob && CHAT_ACTIVE.has(museState.chatJob.status)));
@@ -1365,7 +1561,6 @@ export function renderMuseChatMessages() {
     stream.innerHTML = `<div class="mchat-boundary"><svg class="icon"><use href="#i-clock"/></svg><p>${boundary}<br>进程重启或超过 1 小时后，后台不再保留消息与回复；完整内容请 <a href="https://muse.ai" target="_blank" rel="noopener">去 Muse 查看</a>。</p></div>`;
     return;
   }
-  const now = Math.floor(Date.now() / 1000);
   const prev = museState.chatSeen;
   const seen = new Set(jobs.map((j) => j.chat_id));
   // The signature is rendered as if every card were already on screen, so the
@@ -1379,11 +1574,18 @@ export function renderMuseChatMessages() {
     stream.dataset.ready = '1';
     museState.chatSig = sig;
     museState.chatSeen = seen;
+    // The replacement above discarded every live node the clock had painted:
+    // countdowns, the streamed draft and the approval clocks all start as empty
+    // placeholders again. Ask the running clock for one tick through the same
+    // entry the interval uses, synchronously, before the browser can paint the
+    // new DOM; otherwise the countdown visibly blinks empty for up to a second.
+    // No second patch path: requestMuseChatLiveTick invokes the clock's tick.
+    requestMuseChatLiveTick();
     if (nearBottom) stream.scrollTop = stream.scrollHeight;
   }
-  // Countdown seconds and the streamed draft change every tick without
-  // changing the structure above; patch them in place instead of rebuilding.
-  refreshChatLiveText(stream, jobs, now);
+  // Countdown seconds and the streamed draft are not computed here: the clock is
+  // the only source of `now` and the only caller of patchMuseChatLiveText (a
+  // structural replacement requests that same tick above).
 }
 
 function renderMuseChat() {
@@ -1456,18 +1658,23 @@ function startMuseChatPolling(id) {
 
 async function loadMuseChatThread() {
   const token = ++museState.chatLoadToken;
+  const routeGen = museState.chatRouteGen;
+  const stillCurrent = () => token === museState.chatLoadToken && museChatRouteCurrent(routeGen);
   stopChatPolling();
   museState.chatLoading = true;
   museState.chatJob = null;
-  if (currentRoute === 'muse-chat') renderMuseChat();
+  if (museChatRouteCurrent(routeGen)) renderMuseChat();
   if (!museState.chatPeer) {
     museState.chatLoading = false;
-    if (currentRoute === 'muse-chat') renderMuseChat();
+    if (museChatRouteCurrent(routeGen)) renderMuseChat();
     return;
   }
   try {
     const thread = await api(chatThreadURL(museState.chatPeer, museState.chatSession));
-    if (token !== museState.chatLoadToken) return;
+    // Route generation as well as the load token: leaving muse-chat during the
+    // fetch must not let this continuation write the old thread or start the
+    // job poll. stopMuseChat() has already cleared everything it owns.
+    if (!stillCurrent()) return;
     museState.chatThread = thread;
     const active = (thread.jobs || []).slice().reverse().find((j) => CHAT_ACTIVE.has(j.status)) || null;
     if (active) {
@@ -1475,36 +1682,70 @@ async function loadMuseChatThread() {
       startMuseChatPolling(active.chat_id);
     }
   } catch (err) {
-    if (token !== museState.chatLoadToken) return;
+    if (!stillCurrent()) return;
     museState.chatThread = { peer_id: museState.chatPeer, session: museState.chatSession, jobs: [], sessions: [] };
     museState.chatError = '加载对话失败：' + err.message;
   } finally {
-    if (token === museState.chatLoadToken) {
+    // The whole cleanup is generation-guarded, not just the render: a leave
+    // bumps chatRouteGen but does not necessarily bump chatLoadToken, so a
+    // token-only check would still let this stale continuation clear the
+    // loading flag of a route the operator already left. stopMuseChat() and a
+    // newer entry reset the flag themselves.
+    if (stillCurrent()) {
       museState.chatLoading = false;
-      if (currentRoute === 'muse-chat') renderMuseChat();
+      renderMuseChat();
     }
   }
 }
 
-export async function openMuseChatRoute() {
-  const { peer, session } = parseMuseChatHash();
-  await refreshMuse();
-  let target = peer;
-  if (!target) {
-    const first = (museState.accounts || []).find((a) => a.chat_enabled);
-    target = first ? first.peer_id : '';
-    if (target) history.replaceState(null, '', museChatHash(target, session));
-  }
+// resetMuseChatViewState clears per-route view state. The once-per-approval
+// notice maps deliberately survive: the same approval must not toast again
+// just because the operator switched tabs and came back. Only a full page
+// reload clears them.
+export function resetMuseChatViewState() {
   museState.chatThread = null;
   museState.chatJob = null;
   museState.chatApprovalBusy = {};
   museState.chatApprovalError = {};
+}
+
+export async function openMuseChatRoute() {
+  // Capture a route generation before the first await. Any leave or newer
+  // entry bumps museState.chatRouteGen; the checks below then discard this
+  // continuation instead of letting it resurrect the clock after
+  // stopMuseChat() already ran.
+  const routeGen = ++museState.chatRouteGen;
+  const parsed = parseMuseChatHash();
+  const peer = parsed.peer;
+  const reservedMain = isReservedChatSession(parsed.session);
+  // A thread load from the previous entry may still be in flight; its finally is
+  // generation-guarded, so this entry owns the loading flag from here on.
+  museState.chatLoading = false;
+  // An old link may still carry session=main. Do not silently translate it
+  // into a send target: show the explicit reason first, then remove the
+  // reserved value from the URL, and only then load the main chat through the
+  // empty value.
+  const session = reservedMain ? '' : (parsed.session || '');
+  // Pass this entry's validity into the refresh itself: the accounts handler
+  // writes accounts/chatStatus before returning, so a check after this await
+  // would be too late to keep a stale response from overwriting the newer
+  // route's state.
+  await refreshMuse({ stillCurrent: () => museChatRouteCurrent(routeGen) });
+  if (!museChatRouteCurrent(routeGen)) return;
+  let target = peer;
+  if (!target) {
+    const first = (museState.accounts || []).find((a) => a.chat_enabled);
+    target = first ? first.peer_id : '';
+  }
+  resetMuseChatViewState();
   museState.chatPeer = target;
-  museState.chatSession = session || '';
+  museState.chatSession = session;
   museState.chatError = '';
   const stream = $('mchatStream');
   if (stream) delete stream.dataset.ready;
-  if (!target) {
+  if (reservedMain) {
+    museState.chatError = CHAT_CODE_TEXT.reserved_session_id;
+  } else if (!target) {
     museState.chatError = '还没有已开通直接对话的成员。回到 Muse 保活页，点成员行的「对话」即可开通并进入。';
   } else {
     const a = accountByPeer(target);
@@ -1514,8 +1755,22 @@ export async function openMuseChatRoute() {
   }
   const budget = $('mchatBudget');
   if (budget) setChatBudgetValue(budget, museChatBudget(CHAT_BUDGET_DEFAULT, museState.chatStatus?.max_budget_secs));
-  if (currentRoute === 'muse-chat') renderMuseChat();
-  if (target) await loadMuseChatThread();
+  // Render the reserved-word explanation before touching the hash.
+  renderMuseChat();
+  if (reservedMain) {
+    history.replaceState(null, '', museChatHash(target, ''));
+  } else if (!peer && target) {
+    history.replaceState(null, '', museChatHash(target, session));
+  }
+  if (target) {
+    await loadMuseChatThread();
+    if (!museChatRouteCurrent(routeGen)) return;
+  }
+  // Render first, then start (and immediately paint from) the clock. Starting
+  // after the last await is the exact line that used to leak the interval, so
+  // the generation check above is repeated by startMuseChatClock itself.
+  renderMuseChat();
+  startMuseChatClock(routeGen);
 }
 
 async function enterMuseChat(a) {
@@ -1551,6 +1806,10 @@ async function sendChatPage(e) {
   if (!museChatReady()) { showChatError(museChatCodeText('muse_chat_disabled')); return; }
   if (!a.chat_enabled) { showChatError(museChatCodeText('muse_chat_access_required')); return; }
   if (activeChatJob()) { showChatError('该成员已有进行中的对话；发送按钮已禁用，请等待完成或停止。'); return; }
+  if (isReservedChatSession(session)) {
+    showChatError(CHAT_CODE_TEXT.reserved_session_id);
+    return;
+  }
   const text = ($('mchatText')?.value || '').trim();
   if (!text) { showChatError('请输入要发送的纯文本。'); return; }
   if ([...text].length > CHAT_TEXT_MAX) { showChatError(`文本超过 ${CHAT_TEXT_MAX} 个 Unicode 码点。`); return; }
@@ -1562,7 +1821,7 @@ async function sendChatPage(e) {
     const v = await api(MUSE_CHAT, {
       method: 'POST',
       body: JSON.stringify({
-        peer_id: peer, text, session_id: museState.chatSession || null,
+        peer_id: peer, text, session_id: session || null,
         budget_secs: budget, block_secs: 0, mode: 'async',
         client_request_id: chatNewRequestID(),
       }),
@@ -1660,12 +1919,25 @@ async function toggleChatRuntime() {
   }
 }
 
-function switchChatSession(session) {
+export function switchChatSession(session, fromSettings = false) {
   session = (session || '').trim();
-  if (session && !CHAT_SESSION_RE.test(session)) {
-    showChatError('side chat session_id 只接受 1–128 个字母、数字、点、下划线、冒号或连字符。');
-    return;
+  const showFailure = (msg) => {
+    if (fromSettings) showChatSettingsError(msg);
+    else showChatError(msg);
+  };
+  if (isReservedChatSession(session)) {
+    showFailure(CHAT_RESERVED_SESSION_TEXT);
+    const sel = $('mchatSession');
+    if (sel) sel.value = isReservedChatSession(museState.chatSession) ? '' : museState.chatSession;
+    return false;
   }
+  if (session && !CHAT_SESSION_RE.test(session)) {
+    showFailure('side chat session_id 只接受 1–128 个字母、数字、点、下划线、冒号或连字符。');
+    const sel = $('mchatSession');
+    if (sel) sel.value = museState.chatSession;
+    return false;
+  }
+  if (fromSettings) showChatSettingsError('');
   showChatError('');
   const hash = museChatHash(museState.chatPeer, session);
   if (location.hash === hash) {
@@ -1673,6 +1945,7 @@ function switchChatSession(session) {
   } else {
     location.hash = hash;
   }
+  return true;
 }
 
 // setChatBudgetValue keeps the select usable when the server ceiling is not one
@@ -1717,8 +1990,16 @@ export function stopMuse() {
 }
 
 export function stopMuseChat() {
+  // Invalidate every deferred continuation (route entry, thread load, clock
+  // tick) before clearing the timers. Clearing alone loses the race: an entry
+  // awaiting refreshMuse() would resume after this and start a fresh interval.
+  museState.chatRouteGen++;
+  // The pending thread load's finally no longer owns this flag (it is
+  // generation-guarded), so the leave itself must release the panel spinner.
+  museState.chatLoading = false;
   if ($('mchatSettings')?.open) $('mchatSettings').close();
   stopChatPolling();
+  stopMuseChatClock();
 }
 
 export function initMuse() {
@@ -1726,6 +2007,7 @@ export function initMuse() {
   setupDialog(settings);
   $('mchatSettingsBtn').onclick = () => {
     $('mchatSessionInput').value = museState.chatSession;
+    showChatSettingsError('');
     settings.showModal();
   };
   $('mchatRuntimeLink').onclick = () => settings.close();
@@ -1752,8 +2034,9 @@ export function initMuse() {
   if (chatSession) chatSession.onchange = () => switchChatSession(chatSession.value);
   const chatSessionApply = $('mchatSessionApply');
   if (chatSessionApply) chatSessionApply.onclick = () => {
-    settings.close();
-    switchChatSession($('mchatSessionInput').value);
+    // Keep the settings dialog open on an invalid/reserved value so the
+    // operator can correct it and the failure stays visible.
+    if (switchChatSession($('mchatSessionInput').value, true)) settings.close();
   };
   const chatBack = $('mchatBackMuse');
   if (chatBack) chatBack.onclick = () => { location.hash = '#muse'; };

@@ -227,6 +227,8 @@ func main() {
 		ChatPerPeerPerHour:  cfg.MuseChatPerPeerPerHour,
 		ChatGlobalPerMinute: cfg.MuseChatGlobalPerMinute,
 
+		DisableApprovalOrphanNotify: !cfg.MuseApprovalOrphanNotify,
+
 		TaskNudgeEnabled:  cfg.MuseTaskNudgeEnabled,
 		TaskNudgeAfter:    time.Duration(cfg.MuseTaskNudgeAfterSecs) * time.Second,
 		TaskNudgeCooldown: time.Duration(cfg.MuseTaskNudgeCooldownSecs) * time.Second,

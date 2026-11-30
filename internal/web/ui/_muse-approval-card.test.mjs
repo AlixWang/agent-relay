@@ -9,6 +9,7 @@
 // "总是允许此站点" when (and only when) upstream lists allow_always. Likewise
 // allow_once no longer requires turn_grant_eligible.
 import path from 'node:path';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -16,6 +17,8 @@ const mod = await import(pathToFileURL(path.join(here, 'js', 'muse.js')).href);
 const {
   museState, museChatJobHTML, museChatApprovalsHTML, museApprovalCardHTML,
   museApprovalCountdown, museApprovalCardExpired, museApprovalDecisionConfirm,
+  museApprovalNearExpiry, isReservedChatSession, CHAT_RESERVED_SESSION_TEXT,
+  patchMuseChatLiveText, resetMuseChatViewState, switchChatSession,
 } = mod;
 
 const assert = (cond, msg) => {
@@ -34,6 +37,8 @@ const base = {
   turn_grant_eligible: true, turn_deny_eligible: true,
   allow_once: true, allow_always: false, deny: true, actionable: true, association: 'round',
   request_expires_at_ms: 1_900_000_100_000,
+  last_observed_at_ms: 1_900_000_020_000,
+  first_actionable_at_ms: 1_900_000_020_000,
 };
 const job = {
   chat_id: 'mc_1', status: 'waiting', text: 'hi', reply: null,
@@ -57,6 +62,23 @@ assert(!html.includes('/post?'), 'path/query is never rendered');
 assert(!html.includes('POST httpbin.org'), 'free-text display is never rendered');
 assert(html.includes('data-approval-expires="1900000100000"'), 'approval expiry is a patchable placeholder');
 assert(!html.includes('1900000100000s'), 'expiry seconds do not enter the markup');
+
+// P0 dual deadlines: the relay job deadline and the Muse approval expiry are
+// shown side by side and remain independently patchable.
+assert(html.includes('中继可处理至'), 'card labels the relay process-until deadline');
+assert(html.includes('Muse 审批到期'), 'card labels the upstream Muse expiry');
+assert(html.includes('data-approval-relay-deadline="1900000100"'), 'relay deadline uses job.deadline_at');
+assert(html.indexOf('中继可处理至') < html.indexOf('Muse 审批到期'), 'relay deadline is shown first');
+assert(html.includes('data-approval-first-actionable="1900000020000"'),
+  'first decidable time is rendered once for the card');
+assert(html.includes('此审批自'), 'first decidable notice explains the start of the window');
+assert(html.includes('data-approval-near'), 'near-expiry reminder is a patchable placeholder');
+assert(museApprovalNearExpiry(1_900_000_000_000, 1_899_999_800) === true,
+  'five-minute boundary and below triggers the near-expiry reminder');
+assert(museApprovalNearExpiry(1_900_000_000_000, 1_899_999_000) === false,
+  'well before expiry does not trigger the reminder');
+assert(museApprovalNearExpiry(1_900_000_000_000, 1_900_000_100) === false,
+  'an already expired approval does not get a future reminder');
 assert(html.includes('scope 键（3）'), 'scope keys are collapsible');
 assert(html.includes('approval_id'), 'approval id is collapsible');
 
@@ -190,7 +212,11 @@ museState.chatApprovalBusy = {};
 // Terminal job freezes the card; it is kept, not deleted, and has no buttons.
 const frozenJob = { ...job, status: 'timeout', approvals: [{ ...base, frozen: true, actionable: false }] };
 const frozenHTML = museChatJobHTML(frozenJob);
-assert(frozenHTML.includes('对话已结束等待，审批仍在 Muse 待处理'), 'frozen copy');
+assert(frozenHTML.includes('中继已停止等待。上次查看时此审批待处理，请到成员 Muse 核对；不要连续重发。'),
+  'frozen copy says the last observation was pending and upstream state is unknown');
+assert(!frozenHTML.includes('审批仍在 Muse 待处理'),
+  'frozen copy never asserts the approval is still pending in Muse');
+assert(frozenHTML.includes('最后一次成功观察'), 'frozen card shows the last successful observation time');
 assert(!frozenHTML.includes('data-approval-act'), 'frozen card has no decision buttons');
 
 // 2xx-only language: submitted must not claim the decision took effect.
@@ -215,5 +241,169 @@ assert(museApprovalCardExpired({ request_expires_at_ms: 0 }) === false,
 const staleExpired = museApprovalCardHTML({ ...base, approval_id: 'ap_live_exp', request_expires_at_ms: 1_899_999_000_000 }, job);
 assert(staleExpired.includes('data-approval-act="deny"'),
   'server eligibility is authoritative in rendered markup (live tick disables it)');
+
+// P2 reserved word: only the exact literal is reserved; a real side chat with
+// different casing must still be allowed, and the shared copy is the one the
+// dropdown, manual input and send path all show.
+assert(isReservedChatSession('main') === true, 'literal main is reserved');
+assert(isReservedChatSession(' main ') === true, 'trimmed literal main is reserved');
+assert(isReservedChatSession('Main') === false, 'only the exact literal is reserved');
+assert(isReservedChatSession('s_main') === false, 'a real side chat id is not reserved');
+assert(CHAT_RESERVED_SESSION_TEXT.includes('主聊天请选择主聊天项') &&
+  CHAT_RESERVED_SESSION_TEXT.includes('side chat 请填实际 ID'), 'reserved copy is shared');
+
+// Medium 8: the near-expiry banner is only rendered for a pending, associated,
+// decidable card. Submitted / confirmed / unassociated cards have no banner to
+// pop, so they cannot tell the operator to "go check Muse" under this label.
+assert(html.includes('data-approval-near'), 'pending decidable card renders the near-expiry banner');
+assert(!museApprovalCardHTML({ ...base, approval_id: 'ap_submitted', state: 'submitted', actionable: false }, job)
+  .includes('data-approval-near'), 'submitted card must not render the near-expiry banner');
+assert(!museApprovalCardHTML({ ...base, approval_id: 'ap_unbound_near', association: 'unassociated', actionable: false }, job)
+  .includes('data-approval-near'), 'unassociated card must not render the near-expiry banner');
+assert(!museApprovalCardHTML({ ...base, approval_id: 'ap_dispatch_near', submission_dispatched: true }, job)
+  .includes('data-approval-near'), 'in-flight decision must not render the near-expiry banner');
+
+// High 3 + Medium 8: drive the actual per-second tick with two distinct
+// deadlines. The relay deadline is Unix seconds (data-approval-relay-deadline)
+// and the Muse expiry is Unix milliseconds; neither may be interpreted as the
+// other, and the tick must keep running after the job is frozen.
+const toastChildren = [];
+const fakeToastContainer = { appendChild: (el) => toastChildren.push(el) };
+const fakeElements = {
+  toasts: fakeToastContainer,
+};
+const priorDocument = globalThis.document;
+const realSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = () => 0;
+globalThis.document = {
+  getElementById: (id) => fakeElements[id] || null,
+  createElement: () => ({
+    className: '', innerHTML: '',
+    classList: { add() {} }, remove() {}, querySelector: () => ({}),
+  }),
+};
+
+function tickCard({ id, relay, expires, first, buttons }) {
+  const relayEl = { dataset: { approvalRelayDeadline: String(relay) }, textContent: '' };
+  const expiryEl = { dataset: { approvalExpires: String(expires) }, textContent: '' };
+  const firstEl = { dataset: { approvalFirstActionable: String(first) }, textContent: '' };
+  const nearLeft = { textContent: '' };
+  const nearEl = {
+    hidden: true,
+    querySelector: (sel) => (sel === '[data-approval-near-left]' ? nearLeft : null),
+  };
+  const card = {
+    dataset: { approvalId: id },
+    querySelector: (sel) => ({
+      '[data-approval-expires]': expiryEl,
+      '[data-approval-relay-deadline]': relayEl,
+      '[data-approval-near]': nearEl,
+      '[data-approval-first-actionable]': firstEl,
+    })[sel] || null,
+    querySelectorAll: (sel) => (sel === 'button[data-approval-act]' ? buttons : []),
+  };
+  buttons.forEach((b) => { b.closest = () => card; });
+  const stream = {
+    querySelectorAll: (sel) => {
+      if (sel === '.mchat-approval-card') return [card];
+      if (sel === '.mchat-countdown' || sel === '[data-chat-draft]') return [];
+      return [];
+    },
+  };
+  return { stream, relayEl, expiryEl, nearEl, nearLeft, buttons };
+}
+
+museState.chatApprovalAnnounced = {};
+museState.chatApprovalNearWarned = {};
+
+// relay: 1_900_000_100 seconds = 100s after the base; expiry: 1_900_000_200_000ms
+// = 200s after the base. The old code passed the seconds value to a
+// millisecond-based countdown, which showed "已过期" at t+50 while 50s remained.
+const dual = tickCard({
+  id: 'ap_dual', relay: 1_900_000_100, expires: 1_900_000_200_000,
+  first: 1_899_999_900_000,
+  buttons: [{ dataset: { approvalId: 'ap_dual', approvalAct: 'deny' }, disabled: false }],
+});
+patchMuseChatLiveText(dual.stream, [], 1_900_000_050);
+assert(dual.relayEl.textContent === '50s', `relay countdown at t+50 is ${dual.relayEl.textContent}, want 50s`);
+assert(dual.expiryEl.textContent === '2 分钟', `expiry countdown at t+50 is ${dual.expiryEl.textContent}`);
+assert(toastChildren.some((t) => t.innerHTML.includes('现在可决策')),
+  'first decidable toast fired on the actual tick');
+const toastsAfterFirst = toastChildren.length;
+
+patchMuseChatLiveText(dual.stream, [], 1_900_000_090);
+assert(dual.relayEl.textContent === '10s', `relay countdown at t+90 is ${dual.relayEl.textContent}, want 10s`);
+assert(dual.expiryEl.textContent === '1 分钟', `expiry countdown at t+90 is ${dual.expiryEl.textContent}`);
+assert(toastChildren.length === toastsAfterFirst, 'first decidable toast does not repeat on a later tick');
+
+// After the job deadline the relay clock says stopped, while the Muse expiry
+// keeps ticking (the card is frozen but the absolute upstream expiry remains).
+patchMuseChatLiveText(dual.stream, [], 1_900_000_110);
+assert(dual.relayEl.textContent === '已停止等待', 'relay clock reports the end of the job wait');
+assert(dual.expiryEl.textContent === '1 分钟', 'Muse expiry keeps counting after the job wait ended');
+
+// Medium 8: the near-expiry toast fires for an eligible pending card, once.
+museState.chatApprovalAnnounced = {};
+museState.chatApprovalNearWarned = {};
+const nearTick = tickCard({
+  id: 'ap_near', relay: 1_900_000_100, expires: 1_900_000_400_000, first: 0,
+  buttons: [{ dataset: { approvalId: 'ap_near', approvalAct: 'deny' }, disabled: false }],
+});
+const beforeNearToasts = toastChildren.length;
+patchMuseChatLiveText(nearTick.stream, [], 1_900_000_150);
+assert(nearTick.nearEl.hidden === false, 'near-expiry banner is shown inside the five-minute window');
+assert(toastChildren.length === beforeNearToasts + 1, 'near-expiry toast fired once');
+assert(toastChildren[toastChildren.length - 1].innerHTML.includes('临近 Muse 到期'), 'near-expiry toast names the clock');
+patchMuseChatLiveText(nearTick.stream, [], 1_900_000_151);
+assert(toastChildren.length === beforeNearToasts + 1, 'near-expiry toast is not repeated on the next tick');
+
+// Medium 8: an expired, just-disabled button must not count as "now decidable".
+museState.chatApprovalAnnounced = {};
+const beforeExpiredToasts = toastChildren.length;
+const expiredTick = tickCard({
+  id: 'ap_just_expired', relay: 1_900_000_100, expires: 1_900_000_090_000,
+  first: 1_899_999_900_000,
+  buttons: [{ dataset: { approvalId: 'ap_just_expired', approvalAct: 'deny' }, disabled: false }],
+});
+patchMuseChatLiveText(expiredTick.stream, [], 1_900_000_100);
+assert(expiredTick.buttons[0].disabled === true, 'expired card buttons are disabled by the tick');
+assert(!museState.chatApprovalAnnounced.ap_just_expired, 'expired disabled button must not be announced');
+assert(toastChildren.length === beforeExpiredToasts, 'no first-decidable toast for an expired card');
+
+// Medium 8: the once-per-approval tables survive a route re-entry in the same
+// tab; only a full reload clears them.
+museState.chatApprovalAnnounced = { ap_dual: true };
+museState.chatApprovalNearWarned = { ap_dual: true };
+museState.chatApprovalBusy = { ap_dual: true };
+museState.chatApprovalError = { ap_dual: 'old' };
+resetMuseChatViewState();
+assert(museState.chatApprovalAnnounced.ap_dual === true, 'first-decidable dedup survives route re-entry');
+assert(museState.chatApprovalNearWarned.ap_dual === true, 'near-expiry dedup survives route re-entry');
+assert(museState.chatApprovalBusy.ap_dual === undefined, 'route reset still clears in-flight button state');
+assert(museState.chatApprovalError.ap_dual === undefined, 'route reset still clears per-card errors');
+
+globalThis.document = priorDocument;
+globalThis.setTimeout = realSetTimeout;
+
+// Low 9: the manual session field's error must be visible inside the settings
+// dialog, not behind it on the conversation page.
+const indexHTML = readFileSync(path.join(here, 'index.html'), 'utf8');
+assert(indexHTML.includes('id="mchatSettingsErr"'), 'settings dialog carries its own error element');
+const pageErr = { textContent: '', hidden: true };
+const modalErr = { textContent: '', hidden: true };
+const sessionSelect = { value: '' };
+globalThis.document = {
+  getElementById: (id) => ({
+    mchatErr: pageErr, mchatSettingsErr: modalErr, mchatSession: sessionSelect,
+  })[id] || null,
+};
+museState.chatSession = '';
+assert(switchChatSession('main', true) === false, 'manual main is rejected');
+assert(modalErr.textContent.includes('主聊天请选择主聊天项'), 'manual main error is shown in the dialog');
+assert(modalErr.hidden === false, 'dialog error is visible');
+assert(pageErr.textContent === '' && pageErr.hidden === true, 'manual error is not written behind the dialog');
+assert(switchChatSession('bad/id', true) === false, 'manual invalid id is rejected');
+assert(modalErr.textContent.includes('只接受 1–128'), 'invalid id error is shown in the dialog');
+globalThis.document = priorDocument;
 
 console.log('ok muse approval card');
