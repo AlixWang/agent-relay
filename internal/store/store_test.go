@@ -267,6 +267,27 @@ func TestTokenLifecycle(t *testing.T) {
 	}
 }
 
+func TestRedeemInviteRollback(t *testing.T) {
+	st := openTest(t)
+	mustPeer(t, st, "existing")
+	if _, err := st.CreateToken("existing", "duplicate", "initial", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateInvite(&Invite{CodeHash: "invite", ExpiresAt: 10}); err != nil {
+		t.Fatal(err)
+	}
+	peer := &Peer{ID: "new", Status: "pending", CreatedAt: 2}
+	if err := st.RedeemInvite("invite", peer, "duplicate"); err == nil {
+		t.Fatal("duplicate token should fail registration")
+	}
+	if got, err := st.GetPeer(peer.ID); err != nil || got != nil {
+		t.Fatalf("peer after rollback: %+v, %v", got, err)
+	}
+	if err := st.RedeemInvite("invite", peer, "fresh"); err != nil {
+		t.Fatalf("retry after rollback: %v", err)
+	}
+}
+
 func TestInviteAndSmokeAndAudit(t *testing.T) {
 	st := openTest(t)
 	if err := st.CreateInvite(&Invite{CodeHash: "h", IntendedID: "n1", AgentType: "muse", CreatedAt: 1, ExpiresAt: 9999}); err != nil {
@@ -276,7 +297,7 @@ func TestInviteAndSmokeAndAudit(t *testing.T) {
 	if err != nil || inv == nil || inv.IntendedID != "n1" {
 		t.Fatalf("invite: %+v (%v)", inv, err)
 	}
-	if err := st.MarkInviteUsed("h", "n1", 5); err != nil {
+	if err := st.RedeemInvite("h", &Peer{ID: "n1", Status: "pending", CreatedAt: 5}, "initial-hash"); err != nil {
 		t.Fatal(err)
 	}
 	inv, _ = st.GetInvite("h")

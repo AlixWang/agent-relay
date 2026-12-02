@@ -152,19 +152,34 @@ func (r *Runner) RunOnce(now int64) (map[string]int64, error) {
 // JSONL archive, then deletes them. "Fully acked" for direct = recipient
 // acked; for broadcast ('*') = every active peer acked. Held (pending)
 // messages are never archived.
-// scanCap bounds a single retention pass. Threads beyond the cap are counted
-// in threads_skipped (audited) instead of silently blocking TTL forever.
+// scanCap bounds a single retention pass. A persisted cursor resumes later
+// passes at later roots so older threads cannot remain behind a fixed cap.
 const scanCap = 1000
 
 func (r *Runner) archiveOldMessages(cutoff, now int64) (archived, deleted, skipped int, err error) {
-	roots, err := r.st.ThreadRoots(scanCap + 1)
+	const cursorKey = "retention.thread_root_cursor"
+	cursor, err := r.st.GetSetting(cursorKey)
 	if err != nil {
 		return 0, 0, 0, err
 	}
+	roots, err := r.st.ThreadRootsAfter(cursor, scanCap+1)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	nextCursor := ""
 	if len(roots) > scanCap {
 		skipped = len(roots) - scanCap
 		roots = roots[:scanCap]
+		nextCursor = roots[len(roots)-1]
 	}
+	archived, deleted, skipped, err = r.archiveThreads(roots, cutoff, now, skipped)
+	if err == nil && nextCursor != cursor {
+		err = r.st.SetSetting(cursorKey, nextCursor, now)
+	}
+	return archived, deleted, skipped, err
+}
+
+func (r *Runner) archiveThreads(roots []string, cutoff, now int64, skipped int) (int, int, int, error) {
 	var toArchive []*store.Message
 	peers, err := r.st.ListPeers()
 	if err != nil {
@@ -327,11 +342,11 @@ func (r *Runner) fullyAcked(m *store.Message, active map[string]bool, opGlobalRe
 
 func (r *Runner) appendArchive(msgs []*store.Message, now int64) error {
 	dir := filepath.Join(r.policy.DataDir, "archive")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	path := filepath.Join(dir, time.Unix(now, 0).UTC().Format("2006-01")+".jsonl")
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}

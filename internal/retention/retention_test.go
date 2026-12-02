@@ -2,6 +2,7 @@ package retention
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +19,33 @@ func openTest(t *testing.T) store.Store {
 	}
 	t.Cleanup(func() { st.Close() })
 	return st
+}
+
+func TestRetentionResumesPastPinnedRoots(t *testing.T) {
+	st := openTest(t)
+	policy := Policy{MessageTTLDays: 1, DataDir: t.TempDir()}
+	const now = 4 * 86400
+	insert := func(id string, ts int64) {
+		t.Helper()
+		if _, err := st.InsertMessage(&store.Message{ID: id, RootID: id, Sender: "sender", Recipient: "peer", CreatedAt: ts, ApprovalState: "rejected"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert("z-old", 1)
+	for index := range scanCap {
+		insert(fmt.Sprintf("a-%04d", index), now)
+	}
+	for pass, want := range []int64{0, 1} {
+		stats, err := New(st, policy).RunOnce(now)
+		if err != nil || stats["messages_deleted"] != want {
+			t.Fatalf("pass %d: %v, %v", pass, stats, err)
+		}
+	}
+	insert("0-old", 1)
+	stats, err := New(st, policy).RunOnce(now)
+	if err != nil || stats["messages_deleted"] != 1 {
+		t.Fatalf("after wraparound: %v, %v", stats, err)
+	}
 }
 
 func TestArchiveOldFullyAcked(t *testing.T) {
@@ -62,6 +90,15 @@ func TestArchiveOldFullyAcked(t *testing.T) {
 	entries, _ := os.ReadDir(filepath.Join(dir, "archive"))
 	if len(entries) != 1 {
 		t.Fatalf("archive files: %v", entries)
+	}
+	for _, path := range []string{filepath.Join(dir, "archive"), filepath.Join(dir, "archive", entries[0].Name())} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm()&0o077 != 0 {
+			t.Fatalf("%s grants group/other access: %o", path, info.Mode().Perm())
+		}
 	}
 	data, _ := os.ReadFile(filepath.Join(dir, "archive", entries[0].Name()))
 	var m store.Message

@@ -293,6 +293,15 @@ func (c *Config) Validate() error {
 	if c.RatePerMinute < 1 {
 		return fmt.Errorf("rate_per_minute must be >= 1")
 	}
+	if c.MessageTTLDays < 0 {
+		return fmt.Errorf("message_ttl_days must be >= 0")
+	}
+	if c.PeerPruneAfterDays < 0 {
+		return fmt.Errorf("peer_prune_after_days must be >= 0")
+	}
+	if c.AuditRetentionDays < 0 {
+		return fmt.Errorf("audit_retention_days must be >= 0")
+	}
 	if c.AgentLogRetentionDays < 0 {
 		return fmt.Errorf("agent_log_retention_days must be >= 0")
 	}

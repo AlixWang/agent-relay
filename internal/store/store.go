@@ -5,6 +5,7 @@ package store
 import (
 	"database/sql"
 	_ "embed"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -233,7 +234,7 @@ type Store interface {
 	CreateInvite(inv *Invite) error
 	GetInvite(codeHash string) (*Invite, error)
 	ListInvites() ([]*Invite, error)
-	MarkInviteUsed(codeHash, usedBy string, ts int64) error
+	RedeemInvite(codeHash string, peer *Peer, tokenHash string) error
 	DeleteInvite(codeHash string) error
 	// messages
 	InsertMessage(m *Message) (int64, error)
@@ -269,7 +270,7 @@ type Store interface {
 	CountThreadSince(rootID string, sinceSeq int64) (int, error)
 	ThreadOldestTs(rootID string) (int64, error)
 	MaxSeq() (int64, error)
-	ThreadRoots(limit int) ([]string, error)
+	ThreadRootsAfter(after string, limit int) ([]string, error)
 	SearchMessages(query string, limit int) ([]*Message, error)
 	ApproveMessage(seq int64, approved bool) error
 	DeleteMessages(seqs []int64) error
@@ -1073,9 +1074,46 @@ func (s *sqliteStore) ListInvites() ([]*Invite, error) {
 	return out, rows.Err()
 }
 
-func (s *sqliteStore) MarkInviteUsed(codeHash, usedBy string, ts int64) error {
-	_, err := s.db.Exec(`UPDATE invites SET used_by=?, used_at=? WHERE code_hash=?`, usedBy, ts, codeHash)
-	return err
+var (
+	ErrInviteUnavailable = errors.New("invite unavailable")
+	ErrPeerIDTaken       = errors.New("peer id already registered")
+)
+
+func (s *sqliteStore) RedeemInvite(codeHash string, peer *Peer, tokenHash string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	claim, err := tx.Exec(`UPDATE invites SET used_by=?, used_at=? WHERE code_hash=? AND used_at=0 AND used_by=''
+		AND expires_at>=? AND (intended_id='' OR intended_id=?)`, peer.ID, peer.CreatedAt, codeHash, peer.CreatedAt, peer.ID)
+	if err != nil {
+		return err
+	}
+	count, err := claim.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count != 1 {
+		return ErrInviteUnavailable
+	}
+	created, err := tx.Exec(`INSERT INTO peers(id,agent_type,protocol_ver,capabilities,status,created_at)
+		SELECT ?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM peers WHERE id=? COLLATE NOCASE)`,
+		peer.ID, peer.AgentType, peer.ProtocolVer, peer.Capabilities, peer.Status, peer.CreatedAt, peer.ID)
+	if err != nil {
+		return err
+	}
+	count, err = created.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count != 1 {
+		return ErrPeerIDTaken
+	}
+	if _, err := tx.Exec(`INSERT INTO tokens(peer_id,token_hash,label,created_at) VALUES(?,?,'initial',?)`, peer.ID, tokenHash, peer.CreatedAt); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *sqliteStore) DeleteInvite(codeHash string) error {
@@ -1264,17 +1302,7 @@ func (s *sqliteStore) AckIfVisible(messageSeq int64, peerID string, ts int64) (b
 	if err != nil || !ok {
 		return false, err
 	}
-	var scope string
-	if err := s.db.QueryRow(`SELECT scope FROM messages WHERE seq=?`, messageSeq).Scan(&scope); err != nil {
-		return false, err
-	}
 	if err := s.Ack(messageSeq, peerID, ts); err != nil {
-		return false, err
-	}
-	// The ack row is audit; the watermark is delivery. Advance it in the same
-	// call so a crash between the two can only cause a redelivery, never a
-	// skip.
-	if _, err := s.AdvanceReadWatermark(scope, peerID, ts); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -1890,18 +1918,12 @@ func (s *sqliteStore) MaxSeq() (int64, error) {
 	return v.Int64, nil
 }
 
-func (s *sqliteStore) ThreadRoots(limit int) ([]string, error) {
-	// The old clamp was <=0||>1000 -> 100, which silently turned every
-	// caller's "1001 means scan more than the cap" probe into "scan the
-	// newest 100", so threads_skipped was unreachable dead code and old
-	// threads never expired.
-	if limit <= 0 {
-		limit = 100
+func (s *sqliteStore) ThreadRootsAfter(after string, limit int) ([]string, error) {
+	query := `SELECT DISTINCT root_id FROM messages WHERE root_id > ? ORDER BY root_id LIMIT ?`
+	if after == "" {
+		query = `SELECT DISTINCT root_id FROM messages WHERE root_id >= ? ORDER BY root_id LIMIT ?`
 	}
-	if limit > 10000 {
-		limit = 10000
-	}
-	rows, err := s.db.Query(`SELECT root_id, MAX(seq) AS mx FROM messages GROUP BY root_id ORDER BY mx DESC LIMIT ?`, limit)
+	rows, err := s.db.Query(query, after, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1909,8 +1931,7 @@ func (s *sqliteStore) ThreadRoots(limit int) ([]string, error) {
 	var out []string
 	for rows.Next() {
 		var r string
-		var mx int64
-		if err := rows.Scan(&r, &mx); err != nil {
+		if err := rows.Scan(&r); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

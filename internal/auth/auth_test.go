@@ -17,6 +17,36 @@ func openTestStore(t *testing.T) store.Store {
 	return st
 }
 
+func TestRegisterOneInviteOnce(t *testing.T) {
+	st := openTestStore(t)
+	svc := New(st, 3600)
+	code, _, err := svc.CreateInvite("", "muse", "admin", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for _, id := range []string{"first", "second"} {
+		go func() {
+			<-start
+			_, _, err := svc.Register(code, id, "muse", 1, "{}", 101)
+			results <- err
+		}()
+	}
+	close(start)
+	winners := 0
+	for range 2 {
+		if err := <-results; err == nil {
+			winners++
+		} else if reg, ok := err.(*RegisterError); !ok || reg.Code != "used_code" {
+			t.Fatalf("unexpected registration error: %v", err)
+		}
+	}
+	if winners != 1 {
+		t.Fatalf("registered %d peers with one invite", winners)
+	}
+}
+
 func TestRegisterHappyPath(t *testing.T) {
 	st := openTestStore(t)
 	svc := New(st, 3600)

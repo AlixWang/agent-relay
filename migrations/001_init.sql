@@ -401,6 +401,7 @@ CREATE INDEX IF NOT EXISTS idx_room_members_peer ON room_members(peer_id, room_i
 CREATE INDEX IF NOT EXISTS idx_messages_recipient_seq ON messages(recipient, seq);
 CREATE INDEX IF NOT EXISTS idx_messages_root ON messages(root_id, seq);
 CREATE INDEX IF NOT EXISTS idx_messages_sender_id ON messages(sender, id);
+CREATE INDEX IF NOT EXISTS idx_messages_id ON messages(id);
 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
 CREATE INDEX IF NOT EXISTS idx_agent_logs_received ON agent_logs(received_at);
 CREATE INDEX IF NOT EXISTS idx_agent_logs_peer_received ON agent_logs(peer_id, received_at);

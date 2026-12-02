@@ -249,6 +249,20 @@ func TestMuseConfig(t *testing.T) {
 	}
 }
 
+func TestRetentionWindowsRejectNegativeValues(t *testing.T) {
+	for name, set := range map[string]func(*Config){
+		"message": func(c *Config) { c.MessageTTLDays = -1 },
+		"peer":    func(c *Config) { c.PeerPruneAfterDays = -1 },
+		"audit":   func(c *Config) { c.AuditRetentionDays = -1 },
+	} {
+		cfg := Default()
+		set(cfg)
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("%s retention window accepted negative value", name)
+		}
+	}
+}
+
 func TestMuseDirectChatConfig(t *testing.T) {
 	cfg := Default()
 	if cfg.MuseDirectChatEnabled {

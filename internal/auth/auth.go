@@ -183,7 +183,7 @@ func (s *Service) Register(code, id, agentType string, protocolVer int, capabili
 	if inv == nil {
 		return nil, "", &RegisterError{Code: "invalid_code", Detail: "unknown invite code"}
 	}
-	if inv.UsedAt != 0 {
+	if inv.UsedAt != 0 || inv.UsedBy != "" {
 		return nil, "", &RegisterError{Code: "used_code", Detail: "invite already redeemed by " + inv.UsedBy}
 	}
 	if now > inv.ExpiresAt {
@@ -201,13 +201,6 @@ func (s *Service) Register(code, id, agentType string, protocolVer int, capabili
 	if inv.IntendedID != "" && inv.IntendedID != id {
 		return nil, "", &RegisterError{Code: "id_mismatch", Detail: "invite is bound to identity " + inv.IntendedID}
 	}
-	existing, n, err := s.Store.FindPeerFold(id)
-	if err != nil {
-		return nil, "", err
-	}
-	if n > 0 {
-		return nil, "", &RegisterError{Code: "id_taken", Detail: "identity already registered as " + existing.ID}
-	}
 	if agentType == "" {
 		agentType = inv.AgentType
 	}
@@ -222,22 +215,28 @@ func (s *Service) Register(code, id, agentType string, protocolVer int, capabili
 		Status:       "pending",
 		CreatedAt:    now,
 	}
-	if err := s.Store.CreatePeer(peer); err != nil {
-		return nil, "", err
-	}
 	plaintext, err := GenerateToken()
 	if err != nil {
 		return nil, "", err
 	}
-	if _, err := s.Store.CreateToken(id, HashToken(plaintext), "initial", now); err != nil {
-		return nil, "", err
-	}
-	if err := s.Store.MarkInviteUsed(inv.CodeHash, id, now); err != nil {
+	switch err := s.Store.RedeemInvite(inv.CodeHash, peer, HashToken(plaintext)); err {
+	case nil:
+	case store.ErrInviteUnavailable:
+		current, err := s.Store.GetInvite(inv.CodeHash)
+		if err != nil {
+			return nil, "", err
+		}
+		if current != nil && current.UsedBy != "" {
+			return nil, "", &RegisterError{Code: "used_code", Detail: "invite already redeemed by " + current.UsedBy}
+		}
+		return nil, "", &RegisterError{Code: "invalid_code", Detail: "invite unavailable"}
+	case store.ErrPeerIDTaken:
+		return nil, "", &RegisterError{Code: "id_taken", Detail: "identity already registered: " + id}
+	default:
 		return nil, "", err
 	}
 	_ = s.Store.AppendAudit(id, "peer.registered",
 		fmt.Sprintf("agent_type=%s protocol=%d", agentType, protocolVer), now)
-	_ = s.Store.UpdatePeerCapabilities(id, protocolVer, capabilities)
 	return peer, plaintext, nil
 }
 
