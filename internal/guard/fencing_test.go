@@ -202,3 +202,35 @@ func TestTaskDAGWaitingGate(t *testing.T) {
 		t.Fatalf("deps not deduped: %+v", v.NormalizedDeps)
 	}
 }
+
+func TestDecisionGateBlocksWorkerReplies(t *testing.T) {
+	st, g, ticketID, task, _ := fencingFixture(t)
+	now := time.Now().Unix()
+	if _, err := st.RequestDecisionGate(ticketID, "a", "need a human", now); err != nil {
+		t.Fatal(err)
+	}
+	for _, env := range []*Envelope{
+		{ID: "gate-status", To: "a", From: "c", Kind: "status", InReplyTo: task.ID,
+			Status: "started", Payload: "worker tries to progress while a gate is pending"},
+		{ID: "gate-result", To: "a", From: "c", Kind: "result", InReplyTo: task.ID,
+			Payload: "worker tries to finish while a gate is pending"},
+	} {
+		_, err := g.Check(env, now)
+		expectCode(t, err, "decision_gate_pending")
+		rej := err.(*Rejection)
+		if rej.Data["ticket_id"] != ticketID || rej.Data["decision_gate"] != "pending" {
+			t.Fatalf("decision gate data: %+v", rej.Data)
+		}
+	}
+	// Cancellation and execution-time permission requests remain allowed.
+	if _, err := g.Check(&Envelope{ID: "gate-cancel", To: "a", From: "c", Kind: "status",
+		InReplyTo: task.ID, Status: "cancelled",
+		Payload: "worker stops cleanly while the gate is pending"}, now); err != nil {
+		t.Fatalf("cancel should pass: %v", err)
+	}
+	if _, err := g.Check(&Envelope{ID: "gate-perm", To: "a", From: "c", Kind: "permission_request",
+		InReplyTo: task.ID, Op: "shell.exec", Target: "/tmp/x", Detail: "list",
+		Payload: "worker asks for a separate execution permission"}, now); err != nil {
+		t.Fatalf("permission request should pass: %v", err)
+	}
+}

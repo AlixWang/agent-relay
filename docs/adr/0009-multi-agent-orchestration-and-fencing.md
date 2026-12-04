@@ -1,6 +1,6 @@
 # Multi-agent orchestration and assignment fencing
 
-**Status:** accepted for Phase 2/3 (2026-12-04; implemented in this branch); Phase 4 contract remains proposed
+**Status:** accepted for Phase 2–4 (2026-12-04; implemented on `feat/orca-arch-upgrade`); Phase 5 is observability/docs only
 
 ## Context
 
@@ -204,13 +204,18 @@ Rules:
 - `GET /tickets` and `/admin/attention` expose the tri-state value; the old
   `online` boolean remains as a derived convenience field for compatibility.
 
-### 6. Decision Gate and lease pause (Phase 4)
+### 6. Decision Gate and lease pause (Phase 4 ✅)
 
 Promote the existing message-level `requires_approval` hold to a Ticket-level
 gate:
 
 ```text
-decision_gate = none | pending | approved | rejected
+-- tickets gains:
+decision_gate        TEXT NOT NULL DEFAULT 'none', -- none|pending|approved|rejected
+decision_reason      TEXT NOT NULL DEFAULT '',
+decision_requested_by TEXT NOT NULL DEFAULT '',
+decision_decided_by  TEXT NOT NULL DEFAULT '',
+decision_decided_at  INTEGER NOT NULL DEFAULT 0
 ```
 
 Rules:
@@ -223,10 +228,16 @@ Rules:
   one-off approvals; the Ticket gate is for work that cannot start at all.
 - `GET /admin/attention` puts `pending` gates in the `person/approval` bucket,
   which already exists.
+- The store pauses/resumes the lease inside the same transaction as the gate
+  transition. A projector refresh sees `decision_gate='pending'` and must not
+  resume it; a rejected gate is terminal and keeps
+  `ended_reason='decision_rejected'`.
 - The gate is operator-only to change; agents can request it but never approve
-  their own work.
+  their own work. `POST /tickets/{id}/decision-gate` accepts an assignee,
+  requester, or run coordinator; `POST /admin/tickets/{id}/decision-gate` is the
+  only approve/reject path.
 
-### 7. Structured rejection receipts and `next_action` (Phase 4)
+### 7. Structured rejection receipts and `next_action` (Phase 4 ✅)
 
 Every 4xx/409 response gains an additive envelope (existing `ok`/`error` fields
 stay):
@@ -255,7 +266,7 @@ stay):
 The mapping is centralized in the gateway (`sendRejection` and the new
 `writeReceipt` helper), not duplicated per handler.
 
-### 8. Safe idempotent replay (Phase 4)
+### 8. Safe idempotent replay (Phase 4 ✅)
 
 Write endpoints accept `Idempotency-Key` (and keep the existing message `id` as a
 fallback). The server stores:
@@ -279,11 +290,15 @@ Rules:
 - The body hash must match. A key hit with a different body is `409
   idempotency_conflict` (never replay someone else's result).
 - A replay returns the original status/body and adds `X-Idempotency-Replay: 1`.
-- The row is written in the same transaction as the effect, or immediately after
-  commit with a short grace window; a crash between commit and key write must not
-  produce a second effect (the message `id` UNIQUE constraint remains the last
-  line of defence).
-- Retention follows `message_ttl_days`; keys are pruned with the same runner.
+- Only 2xx responses are stored; 429/5xx are never replayed.
+- Concurrent in-flight calls for the same `(actor, key)` are serialized by a
+  ref-counted per-key mutex. The row is written immediately after the handler
+  returns 2xx; the message `id` UNIQUE constraint remains the last line of
+  defence.
+- Supported routes: `POST /messages`, `/runs`, `/runs/{id}/cancel`,
+  `/admin/runs`, `/admin/runs/{id}/cancel`, ticket claim/renew/abandon/deps/
+  decision-gate, and admin ticket reassign/abandon/reopen/deps/decision-gate.
+- Retention follows `message_ttl_days` (`idempotency_keys_pruned` stat).
 
 ## Invariants
 

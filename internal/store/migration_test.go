@@ -73,7 +73,7 @@ func TestOpenMigratesPreScopeDatabase(t *testing.T) {
 	if _, err := s.db.Exec(`SELECT run_id,parent_task_id,depends_on_json,assignment_id,fence_epoch,delivery_gate,workspace_hint FROM messages LIMIT 1`); err != nil {
 		t.Fatalf("messages phase2/3 columns: %v", err)
 	}
-	if _, err := s.db.Exec(`SELECT run_id,parent_ticket_id,depth,deps_state,consecutive_failures,circuit_broken,reopen_count,workspace_hint FROM tickets LIMIT 1`); err != nil {
+	if _, err := s.db.Exec(`SELECT run_id,parent_ticket_id,depth,deps_state,consecutive_failures,circuit_broken,reopen_count,workspace_hint,decision_gate,decision_reason,decision_requested_by,decision_decided_by,decision_decided_at FROM tickets LIMIT 1`); err != nil {
 		t.Fatalf("tickets phase2/3 columns: %v", err)
 	}
 	if _, err := s.db.Exec(`SELECT attempt_no,fence_epoch,outcome,lease_paused_at,last_heartbeat_at,start_seq FROM ticket_assignments LIMIT 1`); err != nil {
@@ -84,6 +84,9 @@ func TestOpenMigratesPreScopeDatabase(t *testing.T) {
 	}
 	if _, err := s.db.Exec(`SELECT COUNT(*) FROM ticket_deps`); err != nil {
 		t.Fatalf("ticket_deps table: %v", err)
+	}
+	if _, err := s.db.Exec(`SELECT COUNT(*) FROM idempotency_keys`); err != nil {
+		t.Fatalf("idempotency_keys table: %v", err)
 	}
 	// Old rows get the documented defaults, not NULL.
 	var gate, depsState string

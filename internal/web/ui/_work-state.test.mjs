@@ -6,7 +6,7 @@
 // projector writes. This test pins labels, tones and filter parameters; stage
 // ordering is deliberately not redefined here — it comes from internal/stages.
 import assert from 'node:assert/strict';
-import { stageMeta, workFilterParams, STAGE_META } from './js/work.js';
+import { stageMeta, workFilterParams, STAGE_META, livenessMeta, decisionGateMeta, formatDepsSummary } from './js/work.js';
 
 const expected = [
   'person/approval', 'person/answer', 'person/review', 'person/blocked', 'person/dep_failed',
@@ -23,6 +23,16 @@ for (const stage of expected) {
 
 assert.equal(stageMeta('unknown').label, 'unknown');
 assert.equal(stageMeta('').label, '未知');
+
+assert.equal(livenessMeta('live').tone, 'ok');
+assert.equal(livenessMeta('unverifiable').label, '不可确认');
+assert.equal(livenessMeta('').label, '未知');
+assert.equal(decisionGateMeta('pending').label, '待决策');
+assert.equal(decisionGateMeta('rejected').tone, 'bad');
+assert.equal(decisionGateMeta('none').label, '');
+assert.equal(formatDepsSummary({ deps_state: 'ready' }), '无依赖');
+assert.equal(formatDepsSummary({ deps_state: 'waiting_deps', deps: [{}, {}] }), '依赖 2 · waiting_deps');
+assert.equal(formatDepsSummary({ deps_state: 'dep_failed' }), '依赖 dep_failed');
 
 assert.equal(workFilterParams('attention', '').get('stage'), 'attention');
 assert.equal(workFilterParams('working', '').get('stage'), 'working');

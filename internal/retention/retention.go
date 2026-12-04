@@ -144,6 +144,13 @@ func (r *Runner) RunOnce(now int64) (map[string]int64, error) {
 		} else {
 			stats["tickets_pruned"] = n
 		}
+		// Idempotency records live on the same retention horizon as messages:
+		// a replay after that window is no longer expected or useful.
+		if n, err := r.st.PruneIdempotencyKeys(now - int64(r.policy.MessageTTLDays)*86400); err != nil {
+			return stats, err
+		} else {
+			stats["idempotency_keys_pruned"] = n
+		}
 	}
 	return stats, nil
 }

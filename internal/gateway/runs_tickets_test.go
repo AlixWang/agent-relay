@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AlixWang/agent-relay/internal/store"
 	"github.com/AlixWang/agent-relay/internal/work"
 )
 
@@ -430,5 +431,144 @@ func TestDepsAuthorizationAndMaxEdgesHTTP(t *testing.T) {
 		map[string]any{"depends_on_ticket_id": t3}, f.tok["alice"])
 	if code != 409 || out["code"] != "dag_limit_exceeded" {
 		t.Fatalf("max dag edges: %d %+v", code, out)
+	}
+}
+
+func TestDecisionGateHTTP(t *testing.T) {
+	f := newFixture(t)
+	f.registerPeer(t, "alice", "muse")
+	f.registerPeer(t, "bob", "claw")
+	f.registerPeer(t, "carol", "claw")
+	wireWork(t, f)
+
+	code, out := f.do(t, "POST", "/runs", map[string]any{"objective": "gate"}, f.tok["carol"])
+	if code != 200 {
+		t.Fatalf("run: %d %+v", code, out)
+	}
+	runID := out["run"].(map[string]any)["id"].(string)
+	mkTask := func(id string) int64 {
+		code, out := f.do(t, "POST", "/messages", map[string]any{
+			"id": id, "to": "bob", "from": "alice", "run_id": runID,
+			"payload": "decision gate task with real content " + id,
+		}, f.tok["alice"])
+		if code != 200 {
+			t.Fatalf("task %s: %d %+v", id, code, out)
+		}
+		return int64(out["seq"].(float64))
+	}
+	tid := mkTask("gate-task")
+	code, out = f.do(t, "POST", "/tickets/"+itoa(tid)+"/claim",
+		map[string]any{"lease_secs": 60}, f.tok["bob"])
+	if code != 200 {
+		t.Fatalf("claim: %d %+v", code, out)
+	}
+	code, out = f.do(t, "POST", "/tickets/"+itoa(tid)+"/decision-gate",
+		map[string]any{"reason": "needs a human"}, f.tok["bob"])
+	if code != 200 {
+		t.Fatalf("request gate: %d %+v", code, out)
+	}
+	tk := out["ticket"].(map[string]any)
+	if tk["decision_gate"] != "pending" || tk["stage"] != "person/approval" {
+		t.Fatalf("gate ticket: %+v", tk)
+	}
+	a, _ := f.srv.st.LatestAssignment(tid)
+	if a == nil || a.LeasePausedAt == 0 {
+		t.Fatalf("lease not paused: %+v", a)
+	}
+
+	// Worker replies are blocked; requester/coordinator requests are idempotent.
+	code, out = f.do(t, "POST", "/messages", map[string]any{
+		"id": "gate-status", "to": "alice", "from": "bob", "kind": "status",
+		"in_reply_to": "gate-task", "status": "started",
+		"payload": "worker tries to progress while the gate is pending",
+	}, f.tok["bob"])
+	if code != 409 || out["code"] != "decision_gate_pending" {
+		t.Fatalf("gate status: %d %+v", code, out)
+	}
+	data, _ := out["data"].(map[string]any)
+	if data["ticket_id"] != float64(tid) || data["decision_gate"] != "pending" {
+		t.Fatalf("gate data: %+v", out)
+	}
+	code, out = f.do(t, "POST", "/messages", map[string]any{
+		"id": "gate-result", "to": "alice", "from": "bob", "kind": "result",
+		"in_reply_to": "gate-task", "payload": "worker tries to finish while gated",
+	}, f.tok["bob"])
+	if code != 409 || out["code"] != "decision_gate_pending" {
+		t.Fatalf("gate result: %d %+v", code, out)
+	}
+	for _, tok := range []string{f.tok["alice"], f.tok["carol"]} {
+		code, out = f.do(t, "POST", "/tickets/"+itoa(tid)+"/decision-gate",
+			map[string]any{"reason": "still waiting"}, tok)
+		if code != 200 {
+			t.Fatalf("idempotent request: %d %+v", code, out)
+		}
+	}
+
+	cookie := f.adminLogin(t)
+	code, out = f.doAuth(t, "POST", "/admin/tickets/"+itoa(tid)+"/decision-gate",
+		map[string]any{"action": "approve", "reason": "approved"}, cookie)
+	if code != 200 {
+		t.Fatalf("approve: %d %+v", code, out)
+	}
+	if tk := out["ticket"].(map[string]any); tk["decision_gate"] != "approved" {
+		t.Fatalf("approved ticket: %+v", tk)
+	}
+	a, _ = f.srv.st.LatestAssignment(tid)
+	if a.LeasePausedAt != 0 {
+		t.Fatalf("lease not resumed: %+v", a)
+	}
+	code, out = f.do(t, "POST", "/messages", map[string]any{
+		"id": "gate-status-after", "to": "alice", "from": "bob", "kind": "status",
+		"in_reply_to": "gate-task", "status": "started",
+		"payload": "worker progresses after approval",
+	}, f.tok["bob"])
+	if code != 200 {
+		t.Fatalf("status after approval: %d %+v", code, out)
+	}
+
+	// Rejection cancels the ticket and ends the assignment as decision_rejected.
+	rtid := mkTask("gate-reject")
+	code, out = f.do(t, "POST", "/tickets/"+itoa(rtid)+"/claim",
+		map[string]any{"lease_secs": 60}, f.tok["bob"])
+	if code != 200 {
+		t.Fatalf("reject claim: %d %+v", code, out)
+	}
+	code, out = f.do(t, "POST", "/tickets/"+itoa(rtid)+"/decision-gate",
+		map[string]any{"reason": "operator review"}, f.tok["alice"])
+	if code != 200 {
+		t.Fatalf("reject request: %d %+v", code, out)
+	}
+	code, out = f.doAuth(t, "POST", "/admin/tickets/"+itoa(rtid)+"/decision-gate",
+		map[string]any{"action": "reject", "reason": "not approved"}, cookie)
+	if code != 200 {
+		t.Fatalf("reject: %d %+v", code, out)
+	}
+	if tk := out["ticket"].(map[string]any); tk["decision_gate"] != "rejected" ||
+		tk["state"] != "cancelled" || tk["stage"] != "cancelled" {
+		t.Fatalf("rejected ticket: %+v", tk)
+	}
+	ra, _ := f.srv.st.LatestAssignment(rtid)
+	if ra.EndedReason != store.AssignmentReasonDecisionRejected {
+		t.Fatalf("rejected ending: %+v", ra)
+	}
+	code, out = f.do(t, "POST", "/messages", map[string]any{
+		"id": "reject-status", "to": "alice", "from": "bob", "kind": "status",
+		"in_reply_to": "gate-reject", "status": "progress",
+		"payload": "worker tries to continue after rejection",
+	}, f.tok["bob"])
+	if code != 409 {
+		t.Fatalf("status after rejection: %d %+v", code, out)
+	}
+
+	// A prior assignee requesting a gate after reassignment is fenced.
+	code, out = f.doAuth(t, "POST", "/admin/tickets/"+itoa(tid)+"/reassign",
+		map[string]any{"assignee": "carol"}, cookie)
+	if code != 200 {
+		t.Fatalf("reassign: %d %+v", code, out)
+	}
+	code, out = f.do(t, "POST", "/tickets/"+itoa(tid)+"/decision-gate",
+		map[string]any{"reason": "old owner"}, f.tok["bob"])
+	if code != 409 || out["code"] != "assignment_fenced" {
+		t.Fatalf("prior gate request: %d %+v", code, out)
 	}
 }

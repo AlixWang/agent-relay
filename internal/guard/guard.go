@@ -81,6 +81,10 @@ type Rejection struct {
 	Code   string // duplicate_id | loop_fuse_tripped | loop_guard | rate_limited
 	Reason string
 	Retry  int // Retry-After seconds for rate_limited
+	// Data is an optional machine-readable hint for the gateway receipt
+	// (ticket id, current assignee/generation, depth limits, retry hints).
+	// It must never contain tokens or secret plaintext.
+	Data map[string]any
 }
 
 func (r *Rejection) Error() string { return r.Code + ": " + r.Reason }
@@ -199,7 +203,8 @@ func (g *Guard) Check(env *Envelope, now int64) (*Verdict, error) {
 
 	// Rate limit before the heavier checks.
 	if retry, limited := g.rateCheck(env.From, now); limited {
-		return nil, &Rejection{Code: "rate_limited", Reason: "send rate exceeded", Retry: retry}
+		return nil, &Rejection{Code: "rate_limited", Reason: "send rate exceeded", Retry: retry,
+			Data: map[string]any{"retry_after_secs": retry}}
 	}
 
 	// Hard fuse: count and age (minus the admin-cleared watermark).
@@ -272,6 +277,9 @@ func (g *Guard) Check(env *Envelope, now int64) (*Verdict, error) {
 	if env.Kind == "result" {
 		if task := g.taskOfResult(env); task != nil {
 			if err := g.checkAssignmentFence(env, task); err != nil {
+				return nil, err
+			}
+			if err := g.checkDecisionGate(env, task); err != nil {
 				return nil, err
 			}
 		}
@@ -371,7 +379,8 @@ func (g *Guard) prepareTaskDAG(env *Envelope, verdict *Verdict) error {
 	}
 	if maxDepth > 0 && depth > maxDepth {
 		return &Rejection{Code: "delegation_depth_exceeded",
-			Reason: fmt.Sprintf("delegation depth %d exceeds max_delegation_depth %d", depth, maxDepth)}
+			Reason: fmt.Sprintf("delegation depth %d exceeds max_delegation_depth %d", depth, maxDepth),
+			Data:   map[string]any{"depth": depth, "max_depth": maxDepth}}
 	}
 	verdict.Depth = depth
 
@@ -561,6 +570,40 @@ func (g *Guard) authoritativeAssignee(task *store.Message) string {
 	return task.Recipient
 }
 
+// checkDecisionGate blocks worker replies while a human decision is pending.
+// status=cancelled and permission_decision remain allowed so an executor can
+// stop cleanly or answer a separate execution-time approval request.
+func (g *Guard) checkDecisionGate(env *Envelope, task *store.Message) error {
+	if task == nil {
+		return nil
+	}
+	if env.Kind != "result" && !(env.Kind == "status" && env.Status != "cancelled") {
+		return nil
+	}
+	t, err := g.st.GetTicket(task.Seq)
+	if err != nil {
+		return err
+	}
+	if t == nil || t.DecisionGate != "pending" {
+		return nil
+	}
+	return &Rejection{Code: "decision_gate_pending",
+		Reason: "ticket decision gate is pending human approval",
+		Data:   map[string]any{"ticket_id": t.ID, "decision_gate": "pending"}}
+}
+
+func fencedRejection(task *store.Message, latest *store.TicketAssignment, reason string) *Rejection {
+	data := map[string]any{}
+	if task != nil {
+		data["ticket_id"] = task.Seq
+	}
+	if latest != nil {
+		data["current_assignee"] = latest.Assignee
+		data["generation"] = latest.FenceEpoch
+	}
+	return &Rejection{Code: "assignment_fenced", Reason: reason, Data: data}
+}
+
 // checkAssignmentFence fixes the reassignment authority inversion: after a
 // reassign, the new generation owns the ticket and the old assignee is fenced
 // with 409 assignment_fenced. A third party gets 403.
@@ -580,38 +623,31 @@ func (g *Guard) checkAssignmentFence(env *Envelope, task *store.Message) error {
 			return nil
 		}
 		if env.From == task.Recipient {
-			return &Rejection{Code: "assignment_fenced",
-				Reason: "the previous assignee is fenced; only the current assignment may cancel"}
+			return fencedRejection(task, latest, "the previous assignee is fenced; only the current assignment may cancel")
 		}
 		if prior, _ := g.st.WasPriorAssignee(task.Seq, env.From); prior {
-			return &Rejection{Code: "assignment_fenced",
-				Reason: "this assignment generation has ended; cancel must come from the current owner"}
+			return fencedRejection(task, latest, "this assignment generation has ended; cancel must come from the current owner")
 		}
 		return &Rejection{Code: "permission_not_authorized", Reason: "only the task sender or current assignee may cancel"}
 	}
 	if latest.Status == store.AssignmentEnded {
-		return &Rejection{Code: "assignment_fenced",
-			Reason: "the assignment generation has ended; wait for a reassign"}
+		return fencedRejection(task, latest, "the assignment generation has ended; wait for a reassign")
 	}
 	if env.From != latest.Assignee {
 		if env.From == task.Recipient {
-			return &Rejection{Code: "assignment_fenced",
-				Reason: "the previous assignee is fenced; the current assignee owns this ticket"}
+			return fencedRejection(task, latest, "the previous assignee is fenced; the current assignee owns this ticket")
 		}
 		if prior, _ := g.st.WasPriorAssignee(task.Seq, env.From); prior {
-			return &Rejection{Code: "assignment_fenced",
-				Reason: "this assignment generation has ended"}
+			return fencedRejection(task, latest, "this assignment generation has ended")
 		}
 		return &Rejection{Code: "permission_not_authorized",
 			Reason: "write must come from the current assignee"}
 	}
 	if env.AssignmentID > 0 && env.AssignmentID != latest.ID {
-		return &Rejection{Code: "assignment_fenced",
-			Reason: fmt.Sprintf("assignment id %d is stale (current %d)", env.AssignmentID, latest.ID)}
+		return fencedRejection(task, latest, fmt.Sprintf("assignment id %d is stale (current %d)", env.AssignmentID, latest.ID))
 	}
 	if env.FenceEpoch > 0 && env.FenceEpoch != latest.FenceEpoch {
-		return &Rejection{Code: "assignment_fenced",
-			Reason: fmt.Sprintf("fence epoch %d is stale (current %d)", env.FenceEpoch, latest.FenceEpoch)}
+		return fencedRejection(task, latest, fmt.Sprintf("fence epoch %d is stale (current %d)", env.FenceEpoch, latest.FenceEpoch))
 	}
 	return nil
 }
@@ -899,6 +935,9 @@ func (g *Guard) checkHandshake(env *Envelope, rootID string, now int64) error {
 		if err := g.checkAssignmentFence(env, task); err != nil {
 			return err
 		}
+	}
+	if err := g.checkDecisionGate(env, task); err != nil {
+		return err
 	}
 	assignee := g.authoritativeAssignee(task)
 	switch env.Kind {

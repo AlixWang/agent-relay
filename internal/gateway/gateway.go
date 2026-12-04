@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AlixWang/agent-relay/internal/agentlog"
@@ -67,6 +68,14 @@ type Server struct {
 	adminHash []byte
 	mu        sync.Mutex
 
+	// Receipt and idempotency counters (Phase 4/5 health).
+	receiptTotal  atomic.Int64
+	receiptCodes  sync.Map // code -> *atomic.Int64
+	idemReplays   atomic.Int64
+	idemConflicts atomic.Int64
+	idemMu        sync.Mutex
+	idemLocks     map[string]*idemLock
+
 	resourceNotifyMu sync.Mutex
 	resourceNotifyAt map[string]int64
 	// Update jobs live on disk (update-jobs/), not here: the helper
@@ -84,6 +93,7 @@ func New(cfg *config.Config, st store.Store, au *auth.Service, q *queue.Service,
 		serverAddr:       serverAddr,
 		preAuth:          newPreAuthGate(cfg.MaxPreAuthPerIP, cfg.MaxPreAuthFailsPerMin),
 		resourceNotifyAt: map[string]int64{},
+		idemLocks:        map[string]*idemLock{},
 	}
 }
 
@@ -240,6 +250,7 @@ func (s *Server) Handler(web http.Handler) http.Handler {
 	mux.HandleFunc("POST /tickets/{id}/renew", s.handleMyTicketRenew)
 	mux.HandleFunc("POST /tickets/{id}/abandon", s.handleMyTicketAbandon)
 	mux.HandleFunc("POST /tickets/{id}/deps", s.handleMyTicketDeps)
+	mux.HandleFunc("POST /tickets/{id}/decision-gate", s.handleMyTicketDecisionGate)
 	mux.HandleFunc("POST /runs", s.handleCreateRun)
 	mux.HandleFunc("GET /runs", s.handleListRuns)
 	mux.HandleFunc("GET /runs/{id}", s.handleGetRun)
@@ -295,6 +306,7 @@ func (s *Server) Handler(web http.Handler) http.Handler {
 	mux.HandleFunc("POST /admin/tickets/{id}/abandon", s.requireAdmin(s.handleAdminTicketAbandon))
 	mux.HandleFunc("POST /admin/tickets/{id}/reopen", s.requireAdmin(s.handleAdminTicketReopen))
 	mux.HandleFunc("POST /admin/tickets/{id}/deps", s.requireAdmin(s.handleAdminTicketDeps))
+	mux.HandleFunc("POST /admin/tickets/{id}/decision-gate", s.requireAdmin(s.handleAdminTicketDecisionGate))
 	mux.HandleFunc("POST /admin/runs", s.requireAdmin(s.handleAdminCreateRun))
 	mux.HandleFunc("GET /admin/runs", s.requireAdmin(s.handleAdminListRuns))
 	mux.HandleFunc("GET /admin/runs/{id}", s.requireAdmin(s.handleAdminGetRun))
@@ -378,7 +390,7 @@ func (s *Server) Handler(web http.Handler) http.Handler {
 		// API routes above take precedence).
 		mux.Handle("/", web)
 	}
-	return mux
+	return s.metricsMiddleware(s.idempotencyMiddleware(mux))
 }
 
 // ---- helpers ----
@@ -390,6 +402,12 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 }
 
 func writeErr(w http.ResponseWriter, code int, msg string) {
+	// 4xx responses use the structured receipt envelope; 5xx keeps the old
+	// compact shape (internal failures are not actionable client errors).
+	if code >= 400 && code < 500 {
+		writeReceipt(w, code, defaultReceiptCode(code), msg, nil)
+		return
+	}
 	writeJSON(w, code, map[string]any{"ok": false, "error": msg})
 }
 
@@ -452,7 +470,7 @@ func (s *Server) authed(w http.ResponseWriter, r *http.Request) (*store.Peer, *s
 	}
 	if p == nil {
 		s.preAuth.recordFail(ip)
-		writeErr(w, 401, "unauthorized")
+		s.writeReceipt(w, 401, "unauthorized", "unauthorized", nil)
 		return nil, nil
 	}
 	s.auth.Touch(t.ID, s.clientIP(r))
@@ -462,9 +480,8 @@ func (s *Server) authed(w http.ResponseWriter, r *http.Request) (*store.Peer, *s
 // checkVersion enforces §8.5: below min_client → 426.
 func (s *Server) checkVersion(w http.ResponseWriter, p *store.Peer) bool {
 	if p.ProtocolVer < s.cfg.MinClient {
-		writeJSON(w, 426, map[string]any{
-			"ok": false, "error": "upgrade required: re-run the current onboarding prompt",
-		})
+		s.writeReceipt(w, 426, "protocol_outdated",
+			"upgrade required: re-run the current onboarding prompt", nil)
 		return false
 	}
 	return true
@@ -632,9 +649,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	// token for a client that can never pass the 426 gate would only
 	// produce a confusing register-ok-then-everything-426 experience.
 	if req.ProtocolVersion < s.cfg.MinClient {
-		writeJSON(w, 426, map[string]any{
-			"ok": false, "error": "upgrade required: re-run the current onboarding prompt",
-		})
+		s.writeReceipt(w, 426, "protocol_outdated",
+			"upgrade required: re-run the current onboarding prompt", nil)
 		return
 	}
 	peer, plaintext, err := s.auth.Register(req.Code, req.ID, req.AgentType,
@@ -717,34 +733,31 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) sendRejection(w http.ResponseWriter, err error) {
 	if rej, ok := err.(*guard.Rejection); ok {
-		if rej.Code == "rate_limited" {
+		status := 400
+		switch rej.Code {
+		case "rate_limited":
 			retry := rej.Retry
 			if retry < 1 {
 				retry = 1
 			}
 			w.Header().Set("Retry-After", strconv.Itoa(retry))
-			writeJSON(w, 429, map[string]any{"ok": false, "code": rej.Code, "error": rej.Error()})
-			return
-		}
-		// Direction/approver violations are identity misuse: 403 like the
-		// from/for/by binding checks, not a 409 content refusal.
-		if rej.Code == "permission_not_authorized" {
-			writeJSON(w, 403, map[string]any{"ok": false, "code": rej.Code, "error": rej.Error()})
-			return
-		}
-		code := 400
-		switch rej.Code {
+			if rej.Data == nil {
+				rej.Data = map[string]any{"retry_after_secs": retry}
+			}
+			status = 429
+		case "permission_not_authorized":
+			status = 403
 		case "duplicate_id", "loop_fuse_tripped", "loop_guard",
 			"permission_already_decided", "permission_expired",
 			"bad_permission_ref", "permission_rate_limited", "progress_throttled",
-			"status_throttled", "status_already_terminal",
-			"ambiguous_recipient",
+			"status_throttled", "status_already_terminal", "ambiguous_recipient",
 			"assignment_fenced", "circuit_broken", "delegation_depth_exceeded",
 			"cyclic_dependency", "dependency_failed", "run_not_active",
-			"dag_limit_exceeded", "waiting_deps", "not_claimable":
-			code = 409
+			"dag_limit_exceeded", "waiting_deps", "not_claimable",
+			"decision_gate_pending", "decision_gate_conflict":
+			status = 409
 		}
-		writeJSON(w, code, map[string]any{"ok": false, "code": rej.Code, "error": rej.Error()})
+		s.writeReceipt(w, status, rej.Code, rej.Error(), rej.Data)
 		return
 	}
 	msg := err.Error()
@@ -769,13 +782,14 @@ func (s *Server) sendRejection(w http.ResponseWriter, err error) {
 		strings.HasPrefix(msg, "dag_limit_exceeded"),
 		strings.HasPrefix(msg, "waiting_deps"),
 		strings.HasPrefix(msg, "not_claimable"):
-		writeJSON(w, 409, map[string]any{"ok": false, "error": msg})
+		code := strings.SplitN(msg, ":", 2)[0]
+		s.writeReceipt(w, 409, code, msg, nil)
 	case strings.HasPrefix(msg, "rate_limited"):
 		w.Header().Set("Retry-After", "10")
-		writeJSON(w, 429, map[string]any{"ok": false, "error": msg})
+		s.writeReceipt(w, 429, "rate_limited", msg, map[string]any{"retry_after_secs": 10})
 	default:
 		if strings.HasPrefix(msg, "bad_message") {
-			writeErr(w, 400, msg)
+			s.writeReceipt(w, 400, "bad_message", msg, nil)
 			return
 		}
 		log.Printf("send error: %v", err)
@@ -2191,7 +2205,14 @@ func (s *Server) handleAdminStats(w http.ResponseWriter, r *http.Request) {
 // stay predictable across retention passes.
 func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
-		"ok": true,
+		"ok":                         true,
+		"max_delegation_depth":       s.cfg.MaxDelegationDepth,
+		"max_dispatch_failures":      s.cfg.MaxDispatchFailures,
+		"max_dag_nodes":              s.cfg.MaxDAGNodes,
+		"max_dag_edges":              s.cfg.MaxDAGEdges,
+		"stream_write_timeout_secs":  s.cfg.StreamWriteTimeoutSecs,
+		"max_pre_auth_per_ip":        s.cfg.MaxPreAuthPerIP,
+		"max_pre_auth_fails_per_min": s.cfg.MaxPreAuthFailsPerMin,
 		"retention": map[string]any{
 			"message_ttl_days":            s.cfg.MessageTTLDays,
 			"peer_prune_after_days":       s.cfg.PeerPruneAfterDays,
@@ -2201,9 +2222,13 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 			"agent_log_max_rows_per_peer": s.cfg.AgentLogMaxRowsPerPeer,
 		},
 		"guard": map[string]any{
-			"fuse_max_messages": s.cfg.FuseMaxMessages,
-			"fuse_max_age_secs": s.cfg.FuseMaxAgeSecs,
-			"rate_per_minute":   s.cfg.RatePerMinute,
+			"fuse_max_messages":     s.cfg.FuseMaxMessages,
+			"fuse_max_age_secs":     s.cfg.FuseMaxAgeSecs,
+			"rate_per_minute":       s.cfg.RatePerMinute,
+			"max_delegation_depth":  s.cfg.MaxDelegationDepth,
+			"max_dispatch_failures": s.cfg.MaxDispatchFailures,
+			"max_dag_nodes":         s.cfg.MaxDAGNodes,
+			"max_dag_edges":         s.cfg.MaxDAGEdges,
 		},
 		"resources": map[string]any{
 			"self_registration":    s.cfg.ResourceSelfRegistration,
@@ -2216,6 +2241,21 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 		"presence": map[string]any{
 			"online_timeout_secs": s.cfg.OnlineTimeoutSecs,
 			"verify_timeout_secs": s.cfg.VerifyTimeoutSecs,
+		},
+		"orchestration": map[string]any{
+			"max_delegation_depth":  s.cfg.MaxDelegationDepth,
+			"max_dispatch_failures": s.cfg.MaxDispatchFailures,
+			"max_dag_nodes":         s.cfg.MaxDAGNodes,
+			"max_dag_edges":         s.cfg.MaxDAGEdges,
+		},
+		"stream": map[string]any{
+			"write_timeout_secs": s.cfg.StreamWriteTimeoutSecs,
+			"keepalive_secs":     s.cfg.StreamKeepaliveSecs,
+			"max_per_peer":       s.cfg.StreamMaxPerPeer,
+		},
+		"pre_auth": map[string]any{
+			"max_per_ip":        s.cfg.MaxPreAuthPerIP,
+			"max_fails_per_min": s.cfg.MaxPreAuthFailsPerMin,
 		},
 		"muse": map[string]any{
 			"enabled":            s.muse != nil,

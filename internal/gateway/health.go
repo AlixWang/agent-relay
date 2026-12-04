@@ -47,11 +47,20 @@ func (s *Server) handleAdminHealth(w http.ResponseWriter, r *http.Request) {
 		streamBlock["draining"] = st.Draining
 	}
 	body["stream"] = streamBlock
-	if active, waiting, broken, err := s.st.CountOrchestrationStats(); err == nil {
+	storedKeys := 0
+	if orch, err := s.st.CountOrchestrationStats(); err == nil {
+		storedKeys = orch.IdempotencyKeys
 		body["orchestration"] = map[string]any{
-			"active_runs": active, "waiting_deps_tickets": waiting,
-			"circuit_broken_tickets": broken,
+			"active_runs": orch.ActiveRuns, "waiting_deps_tickets": orch.WaitingDepsTickets,
+			"circuit_broken_tickets": orch.CircuitBrokenTickets,
+			"pending_decision_gates": orch.PendingDecisionGates,
 		}
+	}
+	total, byCode := s.receiptSnapshot()
+	body["receipts"] = map[string]any{"rejections_total": total, "by_code": byCode}
+	body["idempotency"] = map[string]any{
+		"replays_total": s.idemReplays.Load(), "conflicts_total": s.idemConflicts.Load(),
+		"stored_keys": storedKeys,
 	}
 	writeJSON(w, 200, body)
 }

@@ -335,7 +335,13 @@ type Store interface {
 	ReopenTicket(ticketID int64, newAssignee string, leaseSecs, now int64) (*TicketAssignment, error)
 	SetTicketDepsState(ticketID int64, depsState, messageGate, stage string, now int64) error
 	CancelRunTickets(runID string, now int64) ([]int64, error)
-	CountOrchestrationStats() (activeRuns, waitingDepsTickets, circuitBrokenTickets int, err error)
+	CountOrchestrationStats() (*OrchestrationStats, error)
+	RequestDecisionGate(ticketID int64, requestedBy, reason string, now int64) (*Ticket, error)
+	DecideDecisionGate(ticketID int64, approve bool, decidedBy, reason string, now int64) (*Ticket, error)
+	GetIdempotencyKey(actor, key string) (*IdempotencyRecord, error)
+	PutIdempotencyKey(r *IdempotencyRecord) error
+	PruneIdempotencyKeys(olderThan int64) (int64, error)
+	CountIdempotencyKeys() (int, error)
 	SubscribeTicket(ticketID int64, threadRoot, mode string, now int64) error
 	TicketSubscriptions(ticketID int64) ([]*TicketSubscription, error)
 	// ListSubscriptionsByTickets batch-loads subscriptions for many tickets.

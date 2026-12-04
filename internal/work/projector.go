@@ -609,7 +609,7 @@ func (s *Service) refresh(id int64) error {
 	}
 	// A pending decision gate pauses the lease clock; resolving it resumes
 	// the remaining time instead of expiring the ticket while the human thinks.
-	if hasOpen {
+	if hasOpen || t.DecisionGate == "pending" {
 		if err := s.st.PauseAssignmentLease(id, now); err != nil {
 			return err
 		}
@@ -639,6 +639,25 @@ func (s *Service) refresh(id int64) error {
 	d := Derive(task, genMsgs, hasOpen)
 	if latest != nil && d.UpdatedAt < latest.CreatedAt {
 		d.UpdatedAt = latest.CreatedAt
+	}
+	decisionRejected := t.DecisionGate == "rejected"
+	if decisionRejected {
+		// A rejected Decision Gate is terminal. The store already ended the
+		// assignment as decision_rejected; never overwrite that with the
+		// generic ticket_closed reason below.
+		d.State = "cancelled"
+		d.Stage = stages.Cancelled
+		if t.DecisionDecidedAt > d.EndedAt {
+			d.EndedAt = t.DecisionDecidedAt
+		}
+		if t.EndedAt > d.EndedAt {
+			d.EndedAt = t.EndedAt
+		}
+		if d.UpdatedAt < t.DecisionDecidedAt {
+			d.UpdatedAt = t.DecisionDecidedAt
+		}
+	} else if t.DecisionGate == "pending" && d.State == "open" && !t.CircuitBroken {
+		d.Stage = stages.PersonApproval
 	}
 	if t.CircuitBroken && d.State == "open" {
 		d.Stage = stages.PersonCircuitBroken
@@ -725,7 +744,9 @@ func (s *Service) refresh(id int64) error {
 			}
 		}
 	}
-	if d.State == "open" && !t.CircuitBroken && t.DepsState != "waiting_deps" && t.DepsState != "dep_failed" {
+	if decisionRejected {
+		// decision_rejected is the authoritative assignment ending reason.
+	} else if d.State == "open" && !t.CircuitBroken && t.DepsState != "waiting_deps" && t.DepsState != "dep_failed" {
 		// An expired lease is not silently re-armed: the operator must
 		// reassign, and until then the ticket shows as person/offline.
 		if !leaseExpired {

@@ -2,8 +2,11 @@ package gateway
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/AlixWang/agent-relay/internal/store"
 	"github.com/AlixWang/agent-relay/internal/work"
@@ -234,6 +237,8 @@ func (s *Server) writeWorkError(w http.ResponseWriter, err error) {
 		code, status = "waiting_deps", http.StatusConflict
 	case errors.Is(err, store.ErrAssignmentFenced):
 		code, status = "assignment_fenced", http.StatusConflict
+	case errors.Is(err, store.ErrDecisionGateConflict):
+		code, status = "decision_gate_conflict", http.StatusConflict
 	default:
 		msg := err.Error()
 		switch {
@@ -249,7 +254,7 @@ func (s *Server) writeWorkError(w http.ResponseWriter, err error) {
 		writeErr(w, status, err.Error())
 		return
 	}
-	writeJSON(w, status, map[string]any{"ok": false, "code": code, "error": err.Error()})
+	s.writeReceipt(w, status, code, err.Error(), nil)
 }
 
 func (s *Server) handleMyTicketClaim(w http.ResponseWriter, r *http.Request) {
@@ -487,4 +492,151 @@ func (s *Server) addTicketDep(w http.ResponseWriter, r *http.Request, id int64) 
 	}
 	s.notifyAdminEvent("ticket.deps_updated", map[string]any{"id": id, "depends_on": req.DependsOnTicketID})
 	writeJSON(w, 200, map[string]any{"ok": true, "ticket": t})
+}
+
+// ticketActorAllowed reports whether peerID may request a Decision Gate for a
+// ticket: its assignee, requester, or the coordinator of its Run.
+func (s *Server) ticketActorAllowed(t *store.Ticket, peerID string) (bool, error) {
+	if t == nil {
+		return false, nil
+	}
+	if t.Assignee == peerID || t.Requester == peerID {
+		return true, nil
+	}
+	if t.RunID == "" {
+		return false, nil
+	}
+	run, err := s.st.GetRun(t.RunID)
+	if err != nil {
+		return false, err
+	}
+	return run != nil && run.Coordinator == peerID, nil
+}
+
+// handleMyTicketDecisionGate lets an assignee/requester/coordinator request a
+// human decision. Agents can request but never approve or reject.
+func (s *Server) handleMyTicketDecisionGate(w http.ResponseWriter, r *http.Request) {
+	peer, _ := s.authed(w, r)
+	if peer == nil {
+		return
+	}
+	if s.work == nil {
+		writeErr(w, http.StatusServiceUnavailable, "work items are not available")
+		return
+	}
+	id, ok := ticketID(r)
+	if !ok {
+		writeErr(w, 400, "bad ticket id")
+		return
+	}
+	t, err := s.work.Get(id)
+	if err != nil || t == nil {
+		writeErr(w, 404, "ticket not found")
+		return
+	}
+	allowed, err := s.ticketActorAllowed(&t.Ticket, peer.ID)
+	if err != nil {
+		s.writeWorkError(w, err)
+		return
+	}
+	if !allowed {
+		if prior, _ := s.st.WasPriorAssignee(id, peer.ID); prior {
+			s.writeWorkError(w, store.ErrAssignmentFenced)
+			return
+		}
+		writeErr(w, 403, "only the assignee, requester, or run coordinator may request a decision")
+		return
+	}
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	if r.ContentLength != 0 && !s.readJSON(w, r, &req) {
+		return
+	}
+	v, err := s.work.RequestDecisionGate(id, peer.ID, req.Reason)
+	if err != nil {
+		s.writeWorkError(w, err)
+		return
+	}
+	if v == nil {
+		writeErr(w, 404, "ticket not found")
+		return
+	}
+	now := time.Now().Unix()
+	_ = s.st.AppendAudit(peer.ID, "ticket.decision_gate_requested",
+		fmt.Sprintf("ticket=%d reason=%s", id, req.Reason), now)
+	s.notifyAdminEvent("ticket.updated", map[string]any{
+		"id": id, "decision_gate": v.DecisionGate, "stage": v.Stage, "state": v.State,
+	})
+	writeJSON(w, 200, map[string]any{"ok": true, "ticket": v})
+}
+
+// handleAdminTicketDecisionGate is the operator's request/approve/reject API.
+func (s *Server) handleAdminTicketDecisionGate(w http.ResponseWriter, r *http.Request) {
+	if s.work == nil {
+		writeErr(w, http.StatusServiceUnavailable, "work items are not available")
+		return
+	}
+	id, ok := ticketID(r)
+	if !ok {
+		writeErr(w, 400, "bad ticket id")
+		return
+	}
+	var req struct {
+		Action  string `json:"action"`
+		Approve bool   `json:"approve"`
+		Reason  string `json:"reason"`
+	}
+	if !s.readJSON(w, r, &req) {
+		return
+	}
+	action := strings.TrimSpace(req.Action)
+	if action == "" {
+		if req.Approve {
+			action = "approve"
+		} else {
+			action = "reject"
+		}
+	}
+	var (
+		v   *work.TicketView
+		err error
+	)
+	switch action {
+	case "request":
+		v, err = s.work.RequestDecisionGate(id, "admin", req.Reason)
+	case "approve":
+		v, err = s.work.DecideDecisionGate(id, true, "admin", req.Reason)
+	case "reject":
+		v, err = s.work.DecideDecisionGate(id, false, "admin", req.Reason)
+	default:
+		writeErr(w, 400, "action must be request|approve|reject")
+		return
+	}
+	if err != nil {
+		s.writeWorkError(w, err)
+		return
+	}
+	if v == nil {
+		writeErr(w, 404, "ticket not found")
+		return
+	}
+	now := time.Now().Unix()
+	auditAction := "ticket.decision_gate_requested"
+	switch action {
+	case "approve":
+		auditAction = "ticket.decision_gate_approved"
+	case "reject":
+		auditAction = "ticket.decision_gate_rejected"
+	}
+	_ = s.st.AppendAudit("admin", auditAction,
+		fmt.Sprintf("ticket=%d reason=%s", id, req.Reason), now)
+	if action == "approve" {
+		s.notifyPeers(v.Assignee)
+	}
+	s.notifyAdminEvent("ticket.updated", map[string]any{
+		"id": id, "decision_gate": v.DecisionGate, "stage": v.Stage,
+		"state": v.State, "action": action,
+	})
+	writeJSON(w, 200, map[string]any{"ok": true, "ticket": v})
 }

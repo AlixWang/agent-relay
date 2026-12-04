@@ -639,3 +639,94 @@ func TestReassignAfterFailureStartsQueuedGeneration(t *testing.T) {
 		t.Fatalf("reassignment must preserve failures: %+v", v)
 	}
 }
+
+func TestDecisionGatePausesAcrossRefreshAndRebuild(t *testing.T) {
+	st, s := workFixture(t)
+	now := int64(1000)
+	s.now = func() int64 { return now }
+	ctx := context.Background()
+	task := insert(t, st, &store.Message{ID: "t1", Sender: "a", Recipient: "b", Kind: "task",
+		RootID: "a/t1", Payload: "task needing a gate", CreatedAt: now})
+	if err := s.Rebuild(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Claim(task, "b", 60); err != nil {
+		t.Fatal(err)
+	}
+	v, err := s.RequestDecisionGate(task, "a", "please decide")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.DecisionGate != "pending" || v.Stage != stages.PersonApproval {
+		t.Fatalf("gate view: %+v", v)
+	}
+	a, _ := st.LatestAssignment(task)
+	if a.LeasePausedAt != now {
+		t.Fatalf("lease not paused: %+v", a)
+	}
+	// A projector rebuild must not resume a pending gate.
+	if err := s.Rebuild(ctx); err != nil {
+		t.Fatal(err)
+	}
+	a, _ = st.LatestAssignment(task)
+	if a.LeasePausedAt != now || a.LeaseExpiresAt != 1060 {
+		t.Fatalf("rebuild resumed gate: %+v", a)
+	}
+	now = 1030
+	v, err = s.DecideDecisionGate(task, true, "admin", "ok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.DecisionGate != "approved" {
+		t.Fatalf("approved view: %+v", v)
+	}
+	a, _ = st.LatestAssignment(task)
+	if a.LeasePausedAt != 0 || a.LeaseExpiresAt != 1090 {
+		t.Fatalf("lease not resumed: %+v", a)
+	}
+}
+
+func TestDecisionGateRejectionIsTerminal(t *testing.T) {
+	st, s := workFixture(t)
+	now := int64(1000)
+	s.now = func() int64 { return now }
+	ctx := context.Background()
+	task := insert(t, st, &store.Message{ID: "t1", Sender: "a", Recipient: "b", Kind: "task",
+		RootID: "a/t1", Payload: "task that will be rejected", CreatedAt: now})
+	if err := s.Rebuild(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Claim(task, "b", 60); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RequestDecisionGate(task, "a", "review"); err != nil {
+		t.Fatal(err)
+	}
+	v, err := s.DecideDecisionGate(task, false, "admin", "no")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.State != "cancelled" || v.Stage != stages.Cancelled || v.DecisionGate != "rejected" {
+		t.Fatalf("rejected view: %+v", v)
+	}
+	a, _ := st.LatestAssignment(task)
+	if a.EndedReason != store.AssignmentReasonDecisionRejected {
+		t.Fatalf("assignment ending = %q", a.EndedReason)
+	}
+	// Passing/rebuilding again must not overwrite decision_rejected with
+	// ticket_closed.
+	if err := s.Pass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Rebuild(ctx); err != nil {
+		t.Fatal(err)
+	}
+	a, _ = st.LatestAssignment(task)
+	if a.EndedReason != store.AssignmentReasonDecisionRejected {
+		t.Fatalf("rebuild overwrote ending: %+v", a)
+	}
+	tk, _ := st.GetTicket(task)
+	if tk.State != "cancelled" || tk.Stage != stages.Cancelled {
+		t.Fatalf("rebuild overwrote state: %+v", tk)
+	}
+}

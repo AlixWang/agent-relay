@@ -9,25 +9,27 @@ import (
 // being authoritative, so an expired lease is not silently re-armed by the
 // next projector refresh.
 const (
-	AssignmentPending         = "pending"
-	AssignmentRunning         = "running"
-	AssignmentEnded           = "ended"
-	AssignmentReasonReassign  = "reassigned"
-	AssignmentReasonLease     = "lease_expired"
-	AssignmentReasonClosed    = "ticket_closed"
-	AssignmentReasonAbandon   = "abandoned"
-	AssignmentReasonCircuit   = "circuit_broken"
-	AssignmentReasonRunCancel = "run_cancelled"
+	AssignmentPending                = "pending"
+	AssignmentRunning                = "running"
+	AssignmentEnded                  = "ended"
+	AssignmentReasonReassign         = "reassigned"
+	AssignmentReasonLease            = "lease_expired"
+	AssignmentReasonClosed           = "ticket_closed"
+	AssignmentReasonAbandon          = "abandoned"
+	AssignmentReasonCircuit          = "circuit_broken"
+	AssignmentReasonRunCancel        = "run_cancelled"
+	AssignmentReasonDecisionRejected = "decision_rejected"
 )
 
 // Sentinel errors returned by the claim/renew/abandon state machine. The
 // gateway maps them to 409 with a stable code so an LLM can decide whether to
 // wait, escalate, or stop.
 var (
-	ErrCircuitBroken    = errors.New("circuit_broken")
-	ErrNotClaimable     = errors.New("not_claimable")
-	ErrWaitingDeps      = errors.New("waiting_deps")
-	ErrAssignmentFenced = errors.New("assignment_fenced")
+	ErrCircuitBroken        = errors.New("circuit_broken")
+	ErrNotClaimable         = errors.New("not_claimable")
+	ErrWaitingDeps          = errors.New("waiting_deps")
+	ErrAssignmentFenced     = errors.New("assignment_fenced")
+	ErrDecisionGateConflict = errors.New("decision_gate_conflict")
 )
 
 // TicketAssignment is one executor binding. A ticket can have several over

@@ -154,3 +154,16 @@ listen_addr = "0.0.0.0"
 
 公网模式永远要求 TLS（DESIGN §7.3），绝不允许明文 HTTP 对外。
 Tailscale ACL 仍是外层防线，服务端默认只绑 tailnet IP。
+
+## Phase 4–5 运行时说明
+
+- **Decision Gate** 没有独立配置项：`POST /tickets/{id}/decision-gate` 请求后，
+  活跃 assignment 的租约自动暂停；`/admin/tickets/{id}/decision-gate` 批准时顺延剩余
+  租约，拒绝时以 `decision_rejected` 结束 assignment 并取消 ticket。
+- **Idempotency-Key** 是请求级可选开关，不需要配置。存储的 `idempotency_keys`
+  按 `message_ttl_days` 清理（retention 统计键 `idempotency_keys_pruned`）；
+  只有 2xx 响应会被缓存。
+- **`/admin/health`** 额外暴露 `orchestration.pending_decision_gates`、
+  `idempotency{replays_total,conflicts_total,stored_keys}` 与
+  `receipts{rejections_total,by_code}`；`/admin/config` 额外暴露编排上限、
+  SSE 写超时与预认证配额。

@@ -12,7 +12,9 @@
 >
 > 本分支已实现 **Phase 0（本文 + ADR-0008/0009 + ROADMAP）** 与
 > **Phase 1（Relay 传输韧性、定向 Hub、事件驱动投影）**、**Phase 2（Run + Task DAG）**、
-> **Phase 3（Assignment 代际围栏/熔断/深度/三态存活/原子认领）**；Phase 4–5 是后续契约。
+> **Phase 3（Assignment 代际围栏/熔断/深度/三态存活/原子认领）**、
+> **Phase 4（Decision Gate / 结构化回执 / 幂等重放）**、
+> **Phase 5（指标、控制台视图、灰度与迁移策略）**。全部阶段在 `feat/orca-arch-upgrade` 完成。
 
 ## 1. Orca 是什么，不是什么
 
@@ -68,9 +70,9 @@ agent-relay 是另一层基础设施：
 | 连续失败熔断 | **采纳** | Phase 3 ✅ | 每个 Ticket 记录 `consecutive_failures`；同一 assignee 连续 3 次 `status=failed`（或等价终态）→ Ticket 进入 `circuit_broken`，停止自动重派，要求人介入。成功/ready 清零。与现有线程级 fuse 并存：fuse 防消息风暴，circuit 防“同一件工作反复失败”。 |
 | 嵌套委托深度护栏 | **采纳** | Phase 3 ✅ | `tickets.depth` 从父 Ticket 继承 +1；超过 `max_delegation_depth`（默认 4）拒绝新 task，回执 `delegation_depth_exceeded`。避免 A→B→C→… 的无限转包。 |
 | 三态存活证据 | **采纳** | Phase 3 ✅ | `liveness ∈ live\|exited\|unverifiable`。`live` 需要 presence/心跳/lease 证据；`exited` 需要明确终态；`unverifiable` 表示“静默超时，证据不足”。**绝不因静默超时盲目重派**：`unverifiable` 只提醒人/暂停租约，不自动换人。 |
-| `Decision Gate` + 租约暂停/顺延 | **适配** | Phase 4 | 把现有 `requires_approval` hold 升级为 Ticket 级 gate：待批/待决期间 Assignment lease 暂停计时；批准后顺延剩余租约；拒绝则结束 Assignment 并保留证据。 |
-| 结构化拒绝回执 + `next_action` | **采纳** | Phase 4 | 所有 4xx/409 返回 `{code, effects_applied, retryable, next_steps, data}`；`next_action` 是给 LLM 的下一步动作（如 `re_onboard`、`reassign`、`wait`、`escalate`）。保留现有 `error` 字段，旧客户端不受影响。 |
-| 安全幂等重放 | **采纳** | Phase 4 | 写请求带 `Idempotency-Key`；命中已提交结果时返回原结果并加 `X-Idempotency-Replay: 1`。重放只在“同 actor + 同 key + 同 body hash”时成立，避免把别人的请求重放成自己的。 |
+| `Decision Gate` + 租约暂停/顺延 | **适配** | Phase 4 ✅ | 把现有 `requires_approval` hold 升级为 Ticket 级 gate：待批/待决期间 Assignment lease 暂停计时；批准后顺延剩余租约；拒绝则结束 Assignment 并保留证据。 |
+| 结构化拒绝回执 + `next_action` | **采纳** | Phase 4 ✅ | 所有 4xx/409 返回 `{code, effects_applied, retryable, next_steps, data}`；`next_action` 是给 LLM 的下一步动作（如 `re_onboard`、`reassign`、`wait`、`escalate`）。保留现有 `error` 字段，旧客户端不受影响。 |
+| 安全幂等重放 | **采纳** | Phase 4 ✅ | 写请求带 `Idempotency-Key`；命中已提交结果时返回原结果并加 `X-Idempotency-Replay: 1`。重放只在“同 actor + 同 key + 同 body hash”时成立，避免把别人的请求重放成自己的。 |
 | 定向 `NotifyPeers` | **采纳** | Phase 1 ✅ | 直接消息只唤醒收件人 + 该线程的 open-ticket 订阅者；房间按成员唤醒；`*` 才广播。消除“一条私聊让全 fleet 重查数据库”的惊群。 |
 | 连接代际围栏 `4409 SUPERSEDED` | **采纳** | Phase 1 ✅ | `exclusive=1` 订阅递增 peer generation；旧连接收到 `event: control` + `code=4409`，并从 Hub 摘除、释放 per-peer 配额。`stream_max_per_peer=1` 时独占重连不会误触 429。 |
 | 单帧写超时 `4408` | **采纳** | Phase 1 ✅ | `stream_write_timeout_secs`（默认 10，0 关闭）为每次写数据帧/控制帧/`: ping` 设置 `SetWriteDeadline`；超时计入 `write_timeouts_total` 并断开。消息不丢：客户端重连按游标补。 |
@@ -97,10 +99,10 @@ agent-relay 是另一层基础设施：
 |---|---|---|
 | **Phase 0** | 本文 + ADR-0008（传输契约）+ ADR-0009（编排契约）+ ROADMAP §8 | ✅ 本分支 |
 | **Phase 1** | Relay 传输韧性：CloseCode/ControlEvent、`NotifyPeers`、`exclusive` 代际围栏、单帧写超时、优雅 Drain、预认证配额、`ScopeHead` 流、AdminHub、`relay-tail` 看门狗/抖动/控制帧、事务化 permission 写入、批量投影 | ✅ 本分支 |
-| **Phase 2** | Run + Task DAG：`runs`、`ticket_deps`、`messages.delivery_gate`、`tickets.deps_state`、DAG 环检测、依赖完成后的投递唤醒、Run/Ticket API | ✅ 本分支（控制台 DAG 视图留待 Phase 5） |
+| **Phase 2** | Run + Task DAG：`runs`、`ticket_deps`、`messages.delivery_gate`、`tickets.deps_state`、DAG 环检测、依赖完成后的投递唤醒、Run/Ticket API | ✅ 本分支（含控制台 Runs/DAG 视图） |
 | **Phase 3** | 归属与失败：Assignment `attempt_no`/`fence_epoch` 代际鉴权、`circuit_broken`、`max_delegation_depth`、三态 liveness、原子 claim/renew/abandon、过期 lease 的“只提醒不重派” | ✅ 本分支 |
-| **Phase 4** | 决策与回执：Ticket 级 Decision Gate、租约暂停/顺延、结构化拒绝回执 + `next_action`、`Idempotency-Key` 安全重放 | 计划 |
-| **Phase 5** | 运维收口：传输指标（fenced/write-timeout/replay）、fleet 灰度顺序、迁移与弃用策略、控制台可观测性 | 计划 |
+| **Phase 4** | 决策与回执：Ticket 级 Decision Gate、租约暂停/顺延、结构化拒绝回执 + `next_action`、`Idempotency-Key` 安全重放 | ✅ 本分支 |
+| **Phase 5** | 运维收口：传输/编排/回执/幂等指标、fleet 灰度顺序、迁移与弃用策略、控制台工作台/Run/健康视图 | ✅ 本分支 |
 
 ### Phase 2–5 的边界
 
@@ -152,7 +154,7 @@ agent-relay 是另一层基础设施：
 - 编排契约：`docs/adr/0009-multi-agent-orchestration-and-fencing.md`
 - 路线图：`docs/ROADMAP.md` §8
 
-### 6.2 Phase 1–3（代码）
+### 6.2 Phase 1–5（代码）
 
 - 流契约与 Hub：`internal/stream/contract.go`、`internal/stream/stream.go`、
   `internal/stream/admin_hub.go`
@@ -174,9 +176,21 @@ agent-relay 是另一层基础设施：
   run rollup）、`internal/gateway/runs.go`、`internal/gateway/tickets.go`
   （claim/renew/abandon/reopen/deps）、`internal/guard/fencing_test.go`、
   `internal/work/dag_test.go`、`internal/gateway/runs_tickets_test.go`
+- Phase 4：`internal/store/tickets.go`（Decision Gate/租约暂停恢复）、
+  `internal/store/idempotency.go`、`internal/work/projector.go`（gate 投影）、
+  `internal/guard/guard.go`（decision_gate_pending + Rejection.Data）、
+  `internal/gateway/receipts.go`、`internal/gateway/idempotency.go`、
+  `internal/gateway/tickets.go`（decision-gate 路由）、`internal/retention/retention.go`
+  （idempotency 过期清理）。
+- Phase 5：`internal/gateway/health.go`（orchestration/idempotency/receipts）、
+  `internal/gateway/gateway.go`（/admin/config 策略字段）、`internal/web/ui/js/work.js`、
+  `internal/web/ui/js/system.js`、`internal/web/ui/index.html`（Runs/健康卡/决策按钮）、
+  `internal/web/ui/_work-state.test.mjs`。
 - 测试：`internal/stream/stream_test.go`、`internal/gateway/admission_test.go`、
   `internal/gateway/stream_test.go`、`internal/queue/queue_test.go`、
-  `internal/work/projector_test.go`、`cmd/relay-tail/main_test.go`
+  `internal/work/projector_test.go`、`cmd/relay-tail/main_test.go`、
+  `internal/store/decision_gate_test.go`、`internal/gateway/idempotency_test.go`、
+  `internal/gateway/receipts_test.go`、`internal/retention/retention_test.go`。
 
 ### 6.3 兼容性承诺
 
@@ -194,3 +208,63 @@ agent-relay 是另一层基础设施：
 - Orca relay contract：`cloud/packages/relay-contract/`
 - Orca relay app：`cloud/apps/relay/`
 - 本仓库：`docs/DESIGN.md` §4.4b、`docs/SUPERAGENT.md`、ADR-0001、ADR-0008、ADR-0009
+
+
+## 8. Fleet Rollout Order
+
+Phase 0–5 keeps the same deployment unit (one binary + SQLite) and the same
+protocol. A fleet rollout must still respect these ordering constraints:
+
+1. **Server first.** Deploy `agent-relay`; the schema migration is idempotent and
+   runs on boot. The new server still accepts old peers and old `relay-tail`
+   binaries (`protocol_version=1`).
+2. **Watch scripts second.** Only after `/health` reports the new
+   `script_version` / `script_sha256`; nodes self-update through the existing
+   `script_update` flow. Never push nodes before the server artifact exists.
+3. **Receiver binary last.** `client_update` is keyed to `receiver_rev`; a
+   server-only release does not nudge receivers. When `receiver_rev` changes,
+   roll out in waves and keep the previous binary for rollback.
+4. **Console/API clients may be updated at any time.** New response fields are
+   additive; old clients ignore them.
+5. **Verify between waves:** `/admin/health` (`stream`, `orchestration`,
+   `idempotency`, `receipts`), `/health` (`script_sha256`), and a smoke
+   `POST /messages` + `POST /ack` round trip.
+
+Rollback order is the reverse: receiver binary, watch script, server. A server
+rollback is safe for the additive Phase 4–5 schema because older code ignores
+the new columns/tables; `idempotency_keys` rows can be pruned independently.
+
+## 9. Rollback / Kill-Switches
+
+| Knob | Effect | Safe rollback |
+|---|---|---|
+| `scripts_update_enabled=false` | Stops watch-script nudges; reporting/display continue | Restore true after fixing the artifact |
+| `max_pre_auth_per_ip=0`, `max_pre_auth_fails_per_min=0` | Disables pre-auth admission limits | Restore documented defaults |
+| `stream_write_timeout_secs=0` | Disables SSE per-frame write deadline | Restore under proxy/network issues |
+| `max_dag_nodes=1`, `max_dag_edges=1` | Stops new DAG growth without code rollback | Restore after review |
+| `max_dispatch_failures` | Circuit threshold; `POST /admin/tickets/{id}/reopen` clears a tripped circuit | Reopen is explicit and audited |
+| `POST /admin/runs/{id}/cancel` | Closes a Run's open tickets and fails gated messages | Reopen individual tickets if needed |
+| `Idempotency-Key` | Optional per request; absence preserves legacy behavior | Remove header / prune `idempotency_keys` |
+
+Decision Gate rejection is terminal by design; rollback is an explicit
+`POST /admin/tickets/{id}/reopen`, not a silent lease re-arm. Circuit-broken
+tickets never auto-resume.
+
+## 10. Migration / Deprecation Policy
+
+- **Additive first:** new columns are `ALTER TABLE ... ADD COLUMN` with
+  non-NULL defaults in both `internal/store/schema.sql` and
+  `migrations/001_init.sql`; indexes are created after the ALTERs. Boot tolerates
+  duplicate-column errors.
+- **Never rewrite history:** `messages`, tickets and assignments are append-only
+  where practical; Phase 4 stores `start_seq` so generation scoping does not
+  depend on destructive edits.
+- **Deprecation requires a protocol bump:** `protocol_version=1`,
+  `GET /messages/stream?for=X&since=Y`, existing error `ok`/`error` fields and
+  the legacy prompt flow stay until a deliberate protocol revision. Phase 4–5
+  are additive: `decision_gate` fields, receipts, `Idempotency-Key`, and new
+  health blocks.
+- **Retention:** idempotency keys follow `message_ttl_days`; audit/agent logs and
+  ended tickets keep their existing windows.
+- **Docs first:** any future removal updates `docs/API.md`, `docs/CONFIG.md`,
+  ADR-0008/0009, and the distribution prompt in the same change.

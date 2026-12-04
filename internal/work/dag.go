@@ -481,3 +481,40 @@ func failureAfterAssignment(msgs []*store.Message, a *store.TicketAssignment) bo
 	}
 	return latest > a.CreatedAt
 }
+
+// RequestDecisionGate asks a human to decide a ticket. The store pauses the
+// active lease atomically; refresh then projects person/approval.
+func (s *Service) RequestDecisionGate(id int64, requestedBy, reason string) (*TicketView, error) {
+	if _, err := s.st.RequestDecisionGate(id, requestedBy, reason, s.now()); err != nil {
+		return nil, err
+	}
+	if err := s.refresh(id); err != nil {
+		return nil, err
+	}
+	return s.Get(id)
+}
+
+// DecideDecisionGate approves or rejects a pending gate. Approval resumes the
+// paused lease; rejection is terminal and can fail downstream DAG tickets.
+func (s *Service) DecideDecisionGate(id int64, approve bool, decidedBy, reason string) (*TicketView, error) {
+	now := s.now()
+	if _, err := s.st.DecideDecisionGate(id, approve, decidedBy, reason, now); err != nil {
+		return nil, err
+	}
+	if err := s.refresh(id); err != nil {
+		return nil, err
+	}
+	v, err := s.Get(id)
+	if err != nil || v == nil {
+		return v, err
+	}
+	if !approve {
+		if err := s.ReconcileWaitingDeps(now); err != nil {
+			return nil, err
+		}
+		if err := s.RollupRunStatus(v.RunID, now); err != nil {
+			return nil, err
+		}
+	}
+	return v, nil
+}

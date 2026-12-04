@@ -580,6 +580,11 @@ ALTER TABLE tickets ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE tickets ADD COLUMN circuit_broken INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE tickets ADD COLUMN reopen_count INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE tickets ADD COLUMN workspace_hint TEXT NOT NULL DEFAULT '';
+ALTER TABLE tickets ADD COLUMN decision_gate TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE tickets ADD COLUMN decision_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE tickets ADD COLUMN decision_requested_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE tickets ADD COLUMN decision_decided_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE tickets ADD COLUMN decision_decided_at INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_tickets_run ON tickets(run_id, id);
 
 -- Assignment generations: id remains the row identity, attempt_no/fence_epoch
@@ -591,3 +596,16 @@ ALTER TABLE ticket_assignments ADD COLUMN outcome TEXT NOT NULL DEFAULT '';
 ALTER TABLE ticket_assignments ADD COLUMN lease_paused_at INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE ticket_assignments ADD COLUMN last_heartbeat_at INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE ticket_assignments ADD COLUMN start_seq INTEGER NOT NULL DEFAULT 0;
+
+-- Safe idempotent replay (ADR-0009 §8): the stored response is the complete
+-- JSON body of one successful write, scoped by authenticated actor + key.
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    actor       TEXT NOT NULL,
+    key         TEXT NOT NULL,
+    body_hash   TEXT NOT NULL,
+    status_code INTEGER NOT NULL,
+    response    TEXT NOT NULL,
+    created_at  INTEGER NOT NULL,
+    PRIMARY KEY (actor, key)
+);
+CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency_keys(created_at);

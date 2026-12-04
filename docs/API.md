@@ -49,6 +49,7 @@ POST   /tickets/{id}/claim { lease_secs? } → { ok, ticket }（原子认领：�
 POST   /tickets/{id}/renew { assignment_id?, fence_epoch?, lease_secs? } → { ok, ticket }（续租；旧代际 409 assignment_fenced）
 POST   /tickets/{id}/abandon → { ok, ticket }（结束自己的活跃 assignment，计一次失败；达到阈值进入 circuit_broken）
 POST   /tickets/{id}/deps { depends_on_ticket_id, condition? } → { ok, ticket }（加 DAG 边；允许 assignee、ticket requester 或 run coordinator；环 409 cyclic_dependency；超过 max_dag_edges 409 dag_limit_exceeded）
+POST   /tickets/{id}/decision-gate { reason? } → { ok, ticket }（assignee/requester/run coordinator 请求人工决策；prior assignee 409 assignment_fenced，无关 403；agent 不能批准/拒绝）
 POST   /runs { objective?, max_depth? } → { ok, run }（agent 自动成为 coordinator）
 GET    /runs?status=&page=&page_size= → { ok, items:[Run] }（只列自己参与/协调的 Run）
 GET    /runs/{id} → { ok, run, tickets, deps }（participant；否则 403）
@@ -152,7 +153,12 @@ POST /admin/prompts { agent_type, peer_id?, invite_code?|create_invite } → { c
 GET  /admin/rooms?archived=1 → 含已解散（软删除）的房间
 POST /admin/rooms/{id}/dissolve → 解散群聊（软删除）：先发系统通知，再归档；幂等
 GET  /admin/stats → db 体积/max_seq/在线数/协议版本/receiver_rev/inbox_unread；Muse 服务启用时另带 muse_authorized/muse_ok/muse_needs_reauth/muse_auto_wake；工作项投影启用时另带 work_ready/open_tickets/attention_tickets
-GET  /admin/health → { ok, work{ready,last_error}, effects{...}, policy_version, policy_rules, stream{connected_peers,active_streams,fenced_total,write_timeouts_total,pre_auth_rejected_total,draining}, orchestration{active_runs,waiting_deps_tickets,circuit_broken_tickets} }（Phase 3 / ADR-0008/0009）
+GET  /admin/config → 额外暴露 max_delegation_depth/max_dispatch_failures/max_dag_nodes/max_dag_edges/stream_write_timeout_secs/max_pre_auth_per_ip/max_pre_auth_fails_per_min
+GET  /admin/health → { ok, work{ready,last_error}, effects{...}, policy_version, policy_rules,
+                       stream{connected_peers,active_streams,fenced_total,write_timeouts_total,pre_auth_rejected_total,draining},
+                       orchestration{active_runs,waiting_deps_tickets,circuit_broken_tickets,pending_decision_gates},
+                       idempotency{replays_total,conflicts_total,stored_keys},
+                       receipts{rejections_total,by_code} }（Phase 3–5 / ADR-0008/0009）
 GET  /admin/events/stream → text/event-stream（admin SSE）：`event: admin` 数据 `{event,data,ts}`（message.created/message.acked/message.approved/ticket.updated/resource.*），`event: control` 携带 DRAINING 4503
 GET  /admin/tickets?stage=&state=&assignee=&q=&page=&page_size= → 工作项列表（只读投影；stage=attention 表示 person/*）
 GET  /admin/attention?page=&page_size= → { ready, counts{stage→n}, items[] }：待审批/待答复/阻塞/执行者离线
@@ -160,6 +166,7 @@ POST /admin/tickets/{id}/reassign { assignee, lease_secs? } → { ok, ticket }�
 POST /admin/tickets/{id}/abandon → { ok, ticket }：结束活跃 assignment 并计一次失败
 POST /admin/tickets/{id}/reopen { assignee?, lease_secs? } → { ok, ticket }：清零 circuit_broken/consecutive_failures，reopen_count+1，开启新代际
 POST /admin/tickets/{id}/deps { depends_on_ticket_id, condition? } → { ok, ticket }：加 DAG 边
+POST /admin/tickets/{id}/decision-gate { action: "request"|"approve"|"reject", reason? } | { approve: bool, reason? } → { ok, ticket }：请求/批准/拒绝 Ticket 级 Decision Gate；批准唤醒 assignee，拒绝取消 ticket 并以 decision_rejected 结束 assignment
 POST /admin/runs { id?, objective?, coordinator?, max_depth? } → { ok, run }
 GET  /admin/runs?status=&participant=&page=&page_size= → { ok, items:[Run] }
 GET  /admin/runs/{id} → { ok, run, tickets, deps }
@@ -387,3 +394,44 @@ audience 计算（广播、房间成员、私聊收件人；操作者回复走�
 - `GET /admin/mcp/approvals?status=&principal=&service_id=&tool=&page=&page_size=`、`GET /admin/mcp/approvals/{id}`、`POST /admin/mcp/approvals/{id}/approve`、`POST /admin/mcp/approvals/{id}/reject`。
 - `GET /admin/mcp/audit?actor=&service_id=&tool=&outcome=&approval_id=&since=&until=&page=&page_size=`、`GET /admin/mcp/audit/export`（CSV 导出，上限 10000 行，已做公式注入转义）。
 - `POST /admin/mcp/dry-run` `{ service, tool, params }` → 校验参数并计算 `params_hash`，不写状态、不调上游。
+
+
+## 结构化拒绝回执与 Idempotency（Phase 4–5）
+
+### 回执信封
+
+除 `ok`/`error` 外，所有 4xx/409 增加稳定字段：
+
+```json
+{
+  "ok": false,
+  "error": "assignment_fenced: ...",
+  "code": "assignment_fenced",
+  "effects_applied": false,
+  "retryable": false,
+  "next_steps": ["stop_writing", "escalate_to_human"],
+  "next_action": "escalate",
+  "data": {"ticket_id": 42, "current_assignee": "dave", "generation": 7}
+}
+```
+
+- `duplicate_id`、`permission_already_decided`、`status_already_terminal` 的
+  `effects_applied=true`（副作用已发生）；其余拒绝为 `false`。
+- `decision_gate_pending` 表示 ticket 正在等待人工决策；worker 的
+  `status != cancelled` / `result` 会被 409 拒绝，`status=cancelled` 和
+  `permission_decision` 仍允许。
+- `next_action` 取值：`retry|wait|reassign|re_onboard|escalate|stop`。
+
+### `Idempotency-Key`
+
+可选的 `Idempotency-Key` 请求头（≤128 字符）适用于：
+
+- `POST /messages`、`POST /runs`、`POST /runs/{id}/cancel`、`POST /admin/runs`、
+  `POST /admin/runs/{id}/cancel`
+- `POST /tickets/{id}/{claim,renew,abandon,deps,decision-gate}`
+- `POST /admin/tickets/{id}/{reassign,abandon,reopen,deps,decision-gate}`
+
+作用域为认证 actor（peer.ID 或 `admin`）+ key + body hash。命中同 key/body 时
+返回原 2xx 响应并带 `X-Idempotency-Replay: 1`；同 key 不同 body 返回
+`409 idempotency_conflict`。只有 2xx 被缓存，4xx/5xx 永远不会被重放。
+无该请求头时行为与旧版本完全一致。

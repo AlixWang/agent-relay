@@ -37,6 +37,13 @@ type Ticket struct {
 	CircuitBroken       bool   `json:"circuit_broken,omitempty"`
 	ReopenCount         int    `json:"reopen_count,omitempty"`
 	WorkspaceHint       string `json:"workspace_hint,omitempty"`
+	// Ticket-level Decision Gate (ADR-0009 §6). pending pauses the active
+	// assignment lease; rejected cancels the ticket and its assignment.
+	DecisionGate        string `json:"decision_gate,omitempty"`
+	DecisionReason      string `json:"decision_reason,omitempty"`
+	DecisionRequestedBy string `json:"decision_requested_by,omitempty"`
+	DecisionDecidedBy   string `json:"decision_decided_by,omitempty"`
+	DecisionDecidedAt   int64  `json:"decision_decided_at,omitempty"`
 }
 
 // TicketFilter narrows the work-item list. Stage accepts an exact stage or
@@ -65,27 +72,37 @@ func (s *sqliteStore) CreateTicket(t *Ticket) error {
 	if t.DepsState == "" {
 		t.DepsState = "ready"
 	}
+	if t.DecisionGate == "" {
+		t.DecisionGate = "none"
+	}
 	_, err := s.db.Exec(`INSERT INTO tickets(id,thread_root,requester,assignee,state,stage,created_at,updated_at,ended_at,last_seq,
-		run_id,parent_ticket_id,depth,deps_state,consecutive_failures,circuit_broken,reopen_count,workspace_hint)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		run_id,parent_ticket_id,depth,deps_state,consecutive_failures,circuit_broken,reopen_count,workspace_hint,
+		decision_gate,decision_reason,decision_requested_by,decision_decided_by,decision_decided_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO NOTHING`,
 		t.ID, t.ThreadRoot, t.Requester, t.Assignee, t.State, t.Stage,
 		t.CreatedAt, t.UpdatedAt, t.EndedAt, t.LastSeq,
 		t.RunID, t.ParentTicketID, t.Depth, t.DepsState, t.ConsecutiveFailures,
-		boolToInt(t.CircuitBroken), t.ReopenCount, t.WorkspaceHint)
+		boolToInt(t.CircuitBroken), t.ReopenCount, t.WorkspaceHint,
+		t.DecisionGate, t.DecisionReason, t.DecisionRequestedBy, t.DecisionDecidedBy, t.DecisionDecidedAt)
 	return err
 }
 
 func (s *sqliteStore) UpdateTicket(t *Ticket) error {
+	if t.DecisionGate == "" {
+		t.DecisionGate = "none"
+	}
 	_, err := s.db.Exec(`UPDATE tickets
 		SET thread_root=?, requester=?, assignee=?, state=?, stage=?, updated_at=?, ended_at=?, last_seq=?,
 		    run_id=?, parent_ticket_id=?, depth=?, deps_state=?, consecutive_failures=?,
-		    circuit_broken=?, reopen_count=?, workspace_hint=?
+		    circuit_broken=?, reopen_count=?, workspace_hint=?,
+		    decision_gate=?, decision_reason=?, decision_requested_by=?, decision_decided_by=?, decision_decided_at=?
 		WHERE id=?`,
 		t.ThreadRoot, t.Requester, t.Assignee, t.State, t.Stage,
 		t.UpdatedAt, t.EndedAt, t.LastSeq,
 		t.RunID, t.ParentTicketID, t.Depth, t.DepsState, t.ConsecutiveFailures,
-		boolToInt(t.CircuitBroken), t.ReopenCount, t.WorkspaceHint, t.ID)
+		boolToInt(t.CircuitBroken), t.ReopenCount, t.WorkspaceHint,
+		t.DecisionGate, t.DecisionReason, t.DecisionRequestedBy, t.DecisionDecidedBy, t.DecisionDecidedAt, t.ID)
 	return err
 }
 
@@ -97,6 +114,7 @@ func (s *sqliteStore) GetTicket(id int64) (*Ticket, error) {
 const ticketSelect = `SELECT t.id,t.thread_root,t.requester,t.assignee,t.state,t.stage,
 	t.created_at,t.updated_at,t.ended_at,t.last_seq,
 	t.run_id,t.parent_ticket_id,t.depth,t.deps_state,t.consecutive_failures,t.circuit_broken,t.reopen_count,t.workspace_hint,
+	t.decision_gate,t.decision_reason,t.decision_requested_by,t.decision_decided_by,t.decision_decided_at,
 	COALESCE(p.last_seen,0),
 	COALESCE(m.sender,''),COALESCE(m.kind,''),COALESCE(substr(m.payload,1,160),'')
 	FROM tickets t
@@ -109,6 +127,7 @@ func scanTicket(row rowScanner) (*Ticket, error) {
 	if err := row.Scan(&t.ID, &t.ThreadRoot, &t.Requester, &t.Assignee, &t.State, &t.Stage,
 		&t.CreatedAt, &t.UpdatedAt, &t.EndedAt, &t.LastSeq,
 		&t.RunID, &t.ParentTicketID, &t.Depth, &t.DepsState, &t.ConsecutiveFailures, &circuit, &t.ReopenCount, &t.WorkspaceHint,
+		&t.DecisionGate, &t.DecisionReason, &t.DecisionRequestedBy, &t.DecisionDecidedBy, &t.DecisionDecidedAt,
 		&t.AssigneeLastSeen,
 		&t.LastSender, &t.LastKind, &t.LastPreview); err != nil {
 		if err == sql.ErrNoRows {
@@ -117,6 +136,9 @@ func scanTicket(row rowScanner) (*Ticket, error) {
 		return nil, err
 	}
 	t.CircuitBroken = circuit != 0
+	if t.DecisionGate == "" {
+		t.DecisionGate = "none"
+	}
 	return &t, nil
 }
 
@@ -518,7 +540,8 @@ func (s *sqliteStore) ReopenTicket(ticketID int64, newAssignee string, leaseSecs
 	if _, err := tx.Exec(`UPDATE tickets
 		SET circuit_broken=0, consecutive_failures=0, reopen_count=reopen_count+1,
 		    state='open', stage=?, deps_state=CASE WHEN deps_state='dep_failed' THEN 'waiting_deps' ELSE deps_state END,
-		    assignee=?, ended_at=0, updated_at=?
+		    assignee=?, ended_at=0, updated_at=?,
+		    decision_gate='none', decision_decided_by='', decision_decided_at=0
 		WHERE id=?`, stages.Queued, assignee, now, ticketID); err != nil {
 		return nil, err
 	}
@@ -595,14 +618,145 @@ func (s *sqliteStore) CancelRunTickets(runID string, now int64) ([]int64, error)
 	return ids, nil
 }
 
+// RequestDecisionGate opens (or re-opens) a ticket-level Decision Gate. The
+// active assignment's lease is paused in the same transaction so a human
+// decision cannot race an expiry. Calling it again while already pending is
+// idempotent and must not move lease_paused_at.
+func (s *sqliteStore) RequestDecisionGate(ticketID int64, requestedBy, reason string, now int64) (*Ticket, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	t, err := scanTicket(tx.QueryRow(ticketSelect+` WHERE t.id=?`, ticketID))
+	if err != nil {
+		return nil, err
+	}
+	if t == nil {
+		return nil, nil
+	}
+	if t.State != "open" {
+		return nil, ErrNotClaimable
+	}
+	if t.CircuitBroken {
+		return nil, ErrCircuitBroken
+	}
+	if t.DecisionGate == "pending" {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
+		return t, nil
+	}
+	if _, err := tx.Exec(`UPDATE tickets
+		SET decision_gate='pending', decision_reason=?, decision_requested_by=?,
+		    decision_decided_by='', decision_decided_at=0, stage=?, updated_at=?
+		WHERE id=?`, reason, requestedBy, stages.PersonApproval, now, ticketID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE ticket_assignments SET lease_paused_at=?
+		WHERE ticket_id=? AND status!='ended' AND lease_paused_at=0 AND lease_expires_at>?`,
+		now, ticketID, now); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.GetTicket(ticketID)
+}
+
+// DecideDecisionGate approves or rejects a pending Decision Gate. Approval
+// resumes the paused lease; rejection cancels the ticket and ends its active
+// assignment with decision_rejected. Repeated identical decisions are
+// idempotent; a conflicting decision is ErrDecisionGateConflict.
+func (s *sqliteStore) DecideDecisionGate(ticketID int64, approve bool, decidedBy, reason string, now int64) (*Ticket, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	t, err := scanTicket(tx.QueryRow(ticketSelect+` WHERE t.id=?`, ticketID))
+	if err != nil {
+		return nil, err
+	}
+	if t == nil {
+		return nil, nil
+	}
+	if t.DecisionGate != "pending" {
+		if (t.DecisionGate == "approved" && approve) || (t.DecisionGate == "rejected" && !approve) {
+			if err := tx.Commit(); err != nil {
+				return nil, err
+			}
+			return t, nil
+		}
+		return nil, ErrDecisionGateConflict
+	}
+	if approve {
+		if _, err := tx.Exec(`UPDATE tickets
+			SET decision_gate='approved', decision_decided_by=?, decision_decided_at=?,
+			    decision_reason=CASE WHEN ? <> '' THEN ? ELSE decision_reason END,
+			    updated_at=?
+			WHERE id=?`, decidedBy, now, reason, reason, now, ticketID); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(`UPDATE ticket_assignments
+			SET lease_expires_at=lease_expires_at + (? - lease_paused_at), lease_paused_at=0
+			WHERE ticket_id=? AND status!='ended' AND lease_paused_at>0 AND lease_expires_at>0`,
+			now, ticketID); err != nil {
+			return nil, err
+		}
+	} else {
+		if _, err := tx.Exec(`UPDATE tickets
+			SET decision_gate='rejected', decision_decided_by=?, decision_decided_at=?,
+			    decision_reason=CASE WHEN ? <> '' THEN ? ELSE decision_reason END,
+			    state='cancelled', stage=?, ended_at=?, updated_at=?
+			WHERE id=?`, decidedBy, now, reason, reason, stages.Cancelled, now, now, ticketID); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(`UPDATE ticket_assignments
+			SET status='ended', ended_reason=?, outcome=?, lease_paused_at=0, ended_at=?
+			WHERE ticket_id=? AND status!='ended'`,
+			AssignmentReasonDecisionRejected, AssignmentReasonDecisionRejected, now, ticketID); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.GetTicket(ticketID)
+}
+
+// OrchestrationStats is the /admin/health orchestration block.
+type OrchestrationStats struct {
+	ActiveRuns           int `json:"active_runs"`
+	WaitingDepsTickets   int `json:"waiting_deps_tickets"`
+	CircuitBrokenTickets int `json:"circuit_broken_tickets"`
+	PendingDecisionGates int `json:"pending_decision_gates"`
+	IdempotencyKeys      int `json:"idempotency_keys"`
+}
+
 // CountOrchestrationStats feeds the operator health block.
-func (s *sqliteStore) CountOrchestrationStats() (activeRuns, waitingDepsTickets, circuitBrokenTickets int, err error) {
-	if err = s.db.QueryRow(`SELECT COUNT(*) FROM runs WHERE status='active'`).Scan(&activeRuns); err != nil {
-		return
+func (s *sqliteStore) CountOrchestrationStats() (*OrchestrationStats, error) {
+	out := &OrchestrationStats{}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM runs WHERE status='active'`).Scan(&out.ActiveRuns); err != nil {
+		return nil, err
 	}
-	if err = s.db.QueryRow(`SELECT COUNT(*) FROM tickets WHERE state='open' AND deps_state='waiting_deps'`).Scan(&waitingDepsTickets); err != nil {
-		return
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM tickets WHERE state='open' AND deps_state='waiting_deps'`).Scan(&out.WaitingDepsTickets); err != nil {
+		return nil, err
 	}
-	err = s.db.QueryRow(`SELECT COUNT(*) FROM tickets WHERE state='open' AND circuit_broken=1`).Scan(&circuitBrokenTickets)
-	return
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM tickets WHERE state='open' AND circuit_broken=1`).Scan(&out.CircuitBrokenTickets); err != nil {
+		return nil, err
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM tickets WHERE state='open' AND decision_gate='pending'`).Scan(&out.PendingDecisionGates); err != nil {
+		return nil, err
+	}
+	n, err := s.CountIdempotencyKeys()
+	if err != nil {
+		return nil, err
+	}
+	out.IdempotencyKeys = n
+	return out, nil
 }

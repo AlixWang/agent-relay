@@ -152,8 +152,8 @@ func (s *Server) preAuthAdmit(w http.ResponseWriter, r *http.Request) (ip string
 		retry = 5
 	}
 	w.Header().Set("Retry-After", strconv.Itoa(retry))
-	writeJSON(w, http.StatusTooManyRequests, map[string]any{
-		"ok": false, "error": "too many authentication attempts; retry later",
-	})
+	s.writeReceipt(w, http.StatusTooManyRequests, "pre_auth_rate_limited",
+		"too many authentication attempts; retry later",
+		map[string]any{"retry_after_secs": retry})
 	return ip, nil, false
 }
