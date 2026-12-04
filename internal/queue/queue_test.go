@@ -250,3 +250,52 @@ func TestRecipientCaseFoldsToRegisteredID(t *testing.T) {
 		t.Fatalf("unregistered recipient must still be accepted: %v", err)
 	}
 }
+
+// A permission_request is one atomic unit: the message and its decision row
+// must both exist, and a duplicate id must not leave an orphan request row.
+func TestPermissionRequestIsAtomic(t *testing.T) {
+	st := openTestStore(t)
+	mustPeer(t, st, "muse-a")
+	mustPeer(t, st, "muse-b")
+	q := testSvc(st)
+	now := time.Now().Unix()
+	if _, _, _, err := q.Send(&SendRequest{ID: "t1", To: "muse-b", From: "muse-a",
+		Payload: "atomic permission test task with enough distinct wording xxxx"}, now); err != nil {
+		t.Fatalf("task: %v", err)
+	}
+	seq, _, _, err := q.Send(&SendRequest{ID: "pr-atomic", To: "muse-a", From: "muse-b", Kind: "permission_request",
+		InReplyTo: "t1", Op: "shell.exec", Target: "/tmp/x", Detail: "list it",
+		Payload: "B needs approval to run the listing command for this step xxxxx"}, now)
+	if err != nil || seq == 0 {
+		t.Fatalf("permission request: %v seq=%d", err, seq)
+	}
+	pr, err := st.GetPermissionRequest("pr-atomic")
+	if err != nil || pr == nil || pr.Status != "pending" {
+		t.Fatalf("permission row: %+v %v", pr, err)
+	}
+
+	// Duplicate message id with a *different* permission request id: the
+	// transaction must roll the permission row back.
+	_, err = st.InsertMessageWithPermission(&store.Message{
+		ID: "pr-atomic", Sender: "muse-b", Recipient: "muse-a", Kind: "permission_request",
+		RootID: "muse-a/t1", ApprovalState: "n/a", Payload: "dup", CreatedAt: now,
+	}, &store.PermissionRequest{
+		RequestID: "pr-orphan", Thread: "muse-a/t1", Requester: "muse-b",
+		Approver: "muse-a", Status: "pending", CreatedAt: now, ExpiresAt: now + 600,
+	})
+	if err == nil {
+		t.Fatal("duplicate message id accepted")
+	}
+	if orphan, _ := st.GetPermissionRequest("pr-orphan"); orphan != nil {
+		t.Fatalf("permission row survived rollback: %+v", orphan)
+	}
+
+	// The queue maps the same failure to duplicate_id.
+	if _, _, _, err := q.Send(&SendRequest{ID: "pr-atomic", To: "muse-a", From: "muse-b", Kind: "permission_request",
+		InReplyTo: "t1", Op: "shell.exec", Target: "/tmp/y", Detail: "again",
+		Payload: "B re-sends the same request id after a retry in detail xxxxx"}, now); err == nil {
+		t.Fatal("expected duplicate_id")
+	} else if r, ok := err.(*guard.Rejection); !ok || r.Code != "duplicate_id" {
+		t.Fatalf("wrong code: %v", err)
+	}
+}

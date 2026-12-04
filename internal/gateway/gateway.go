@@ -47,20 +47,22 @@ func ReceiverRev() string { return receiverRev }
 
 // Server bundles all dependencies for HTTP handlers.
 type Server struct {
-	cfg       *config.Config
-	st        store.Store
-	auth      *auth.Service
-	guard     *guard.Guard
-	queue     *queue.Service
-	presence  *presence.Service
-	verify    *verify.Service
-	stream    *stream.Hub
-	muse      *muse.Service
-	work      *work.Service
-	effects   *effects.Worker
-	agentLogs *agentlog.Ingestor
-	resources *resources.Service
-	mcp       *mcpgateway.Server
+	cfg         *config.Config
+	st          store.Store
+	auth        *auth.Service
+	guard       *guard.Guard
+	queue       *queue.Service
+	presence    *presence.Service
+	verify      *verify.Service
+	stream      *stream.Hub
+	adminStream *stream.AdminHub
+	preAuth     *preAuthGate
+	muse        *muse.Service
+	work        *work.Service
+	effects     *effects.Worker
+	agentLogs   *agentlog.Ingestor
+	resources   *resources.Service
+	mcp         *mcpgateway.Server
 
 	adminHash []byte
 	mu        sync.Mutex
@@ -80,6 +82,7 @@ func New(cfg *config.Config, st store.Store, au *auth.Service, q *queue.Service,
 		presence: p, verify: v,
 		agentLogs:        agentlog.New(st, cfg.AgentLogRatePerMinute, cfg.AgentLogMaxRowsPerPeer),
 		serverAddr:       serverAddr,
+		preAuth:          newPreAuthGate(cfg.MaxPreAuthPerIP, cfg.MaxPreAuthFailsPerMin),
 		resourceNotifyAt: map[string]int64{},
 	}
 }
@@ -88,6 +91,10 @@ func New(cfg *config.Config, st store.Store, au *auth.Service, q *queue.Service,
 // New so existing construction sites don't change signature. Nil hub
 // disables push: Publish calls become no-ops.
 func (s *Server) SetStream(h *stream.Hub) { s.stream = h }
+
+// SetAdminStream wires the operator event stream (GET /admin/events/stream).
+// Nil keeps the route at 503 and every publish a no-op.
+func (s *Server) SetAdminStream(h *stream.AdminHub) { s.adminStream = h }
 
 // SetMuse wires the optional Muse authorization/keepalive service (DESIGN
 // §4.9). Nil keeps the feature off: the admin routes answer 503 and peers get
@@ -101,13 +108,70 @@ func (s *Server) SetWork(w *work.Service) { s.work = w }
 // SetEffects wires the durable side-effect worker's health view.
 func (s *Server) SetEffects(fx *effects.Worker) { s.effects = fx }
 
-// notifyStream wakes held SSE subscribers after a newly visible message.
-// The DB stays the source of truth: subscribers re-query VisibleTo, so a
-// missed or coalesced ping can never lose a message.
-func (s *Server) notifyStream() {
+// notifyPeers wakes only the named peers (ADR-0008). A direct message must
+// not make every idle receiver re-query the database.
+func (s *Server) notifyPeers(peers ...string) {
 	if s.stream != nil {
-		s.stream.NotifyAll()
+		s.stream.NotifyPeers(peers...)
 	}
+}
+
+// notifyMessageTargets is the precise wake-up rule for a stored message:
+//
+//   - "*" wakes everyone (broadcast is genuinely for everyone);
+//   - a room wakes its members (DB error falls back to everyone: missing a
+//     wake-up is worse than an extra query);
+//   - a direct target wakes the recipient plus every open-ticket subscriber
+//     of the thread except the sender, so context subscriptions see replies
+//     without a broadcast storm.
+func (s *Server) notifyMessageTargets(to, rootID, sender string) {
+	if s.stream == nil {
+		return
+	}
+	switch {
+	case to == "*":
+		s.stream.NotifyAll()
+	case strings.HasPrefix(to, "grp_"):
+		members, err := s.st.ListRoomMembers(to)
+		if err != nil {
+			s.stream.NotifyAll()
+			return
+		}
+		peers := make([]string, 0, len(members))
+		for _, m := range members {
+			peers = append(peers, m.PeerID)
+		}
+		s.notifyPeers(peers...)
+	default:
+		targets := []string{to}
+		if rootID != "" {
+			if subs, err := s.st.SubscribedAssigneesByThread(rootID); err == nil {
+				for _, p := range subs {
+					if p != sender && p != to {
+						targets = append(targets, p)
+					}
+				}
+			}
+		}
+		s.notifyPeers(targets...)
+	}
+}
+
+// notifyWork pokes the ticket projector so a new message becomes a work item
+// in milliseconds instead of waiting for its 2s fallback tick.
+func (s *Server) notifyWork() {
+	if s.work != nil {
+		s.work.Notify()
+	}
+}
+
+// notifyAdminEvent publishes one operator-only console event. Assistants
+// never see this stream.
+func (s *Server) notifyAdminEvent(event string, data map[string]any) {
+	if s.adminStream == nil {
+		return
+	}
+	s.adminStream.Publish(stream.AdminEvent{Event: event, Data: data, Ts: time.Now().Unix()})
 }
 
 func (s *Server) SetGuard(g *guard.Guard) { s.guard = g }
@@ -198,6 +262,8 @@ func (s *Server) Handler(web http.Handler) http.Handler {
 	mux.HandleFunc("GET /admin/stats", s.requireAdmin(s.handleAdminStats))
 	mux.HandleFunc("GET /admin/config", s.requireAdmin(s.handleAdminConfig))
 	mux.HandleFunc("GET /admin/health", s.requireAdmin(s.handleAdminHealth))
+	// Live operator event feed (ADR-0008): console-only SSE, separate hub.
+	mux.HandleFunc("GET /admin/events/stream", s.requireAdmin(s.handleAdminEventsStream))
 	mux.HandleFunc("GET /admin/tickets", s.requireAdmin(s.handleAdminTickets))
 	mux.HandleFunc("GET /admin/attention", s.requireAdmin(s.handleAdminAttention))
 	mux.HandleFunc("POST /admin/tickets/{id}/reassign", s.requireAdmin(s.handleAdminReassign))
@@ -335,7 +401,16 @@ func (s *Server) clientIP(r *http.Request) string {
 }
 
 // authed resolves the bearer token. Writes 401 on failure.
+//
+// The whole authentication phase runs inside the pre-auth admission gate: a
+// token flood is bounded per IP, and only a *failed* lookup is recorded in
+// the failure window. A successful request never counts.
 func (s *Server) authed(w http.ResponseWriter, r *http.Request) (*store.Peer, *store.TokenRow) {
+	ip, release, ok := s.preAuthAdmit(w, r)
+	if !ok {
+		return nil, nil
+	}
+	defer release()
 	tok := bearer(r)
 	p, t, err := s.auth.Authenticate(tok)
 	if err != nil {
@@ -344,6 +419,7 @@ func (s *Server) authed(w http.ResponseWriter, r *http.Request) (*store.Peer, *s
 		return nil, nil
 	}
 	if p == nil {
+		s.preAuth.recordFail(ip)
 		writeErr(w, 401, "unauthorized")
 		return nil, nil
 	}
@@ -511,6 +587,11 @@ func capsString(raw json.RawMessage) (string, error) {
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+	ip, release, ok := s.preAuthAdmit(w, r)
+	if !ok {
+		return
+	}
+	defer release()
 	var req registerReq
 	if !s.readJSON(w, r, &req) {
 		return
@@ -527,6 +608,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	peer, plaintext, err := s.auth.Register(req.Code, req.ID, req.AgentType,
 		req.ProtocolVersion, capsOrDefault(req.Capabilities), time.Now().Unix())
 	if err != nil {
+		s.preAuth.recordFail(ip)
 		if re, ok := err.(*auth.RegisterError); ok {
 			writeErr(w, 400, re.Code+": "+re.Detail)
 			return
@@ -573,9 +655,15 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 202, map[string]any{"ok": true, "held": true, "seq": seq, "id": req.ID, "thread": rootID})
 		return
 	}
-	// A newly visible message wakes held SSE subscribers (DESIGN §4.4b).
-	// Held (202) messages are invisible until admin approve wakes them.
-	s.notifyStream()
+	// A newly visible message wakes only its targets (ADR-0008). Held (202)
+	// messages are invisible until admin approve wakes them. The projector is
+	// poked immediately so the work item appears without waiting for its tick.
+	s.notifyMessageTargets(req.To, rootID, req.From)
+	s.notifyWork()
+	s.notifyAdminEvent("message.created", map[string]any{
+		"seq": seq, "id": req.ID, "from": req.From, "to": req.To,
+		"kind": req.Kind, "thread": rootID,
+	})
 	if req.Kind == "" || req.Kind == "task" {
 		if s.muse != nil && req.To != "*" && req.To != auth.OperatorID && req.To != auth.SystemID && !strings.HasPrefix(req.To, "grp_") {
 			s.muse.MaybeWakeForTask(req.To)
@@ -811,6 +899,15 @@ func (s *Server) handleAck(w http.ResponseWriter, r *http.Request) {
 		} else {
 			skipped = append(skipped, id)
 		}
+	}
+	if acked > 0 {
+		// Advancing the read watermark makes the next message in the scope
+		// deliverable: wake this peer so mode=scope_head pushes it now
+		// instead of on the next unrelated wake-up.
+		s.notifyPeers(peer.ID)
+		s.notifyAdminEvent("message.acked", map[string]any{
+			"by": req.By, "acked": acked, "ids": ids,
+		})
 	}
 	if done, _ := s.verify.CheckCompletion(peer.ID, now); done {
 		log.Printf("peer verified: %s", peer.ID)
@@ -1120,6 +1217,11 @@ func (s *Server) handleSmoke(w http.ResponseWriter, r *http.Request) {
 // ---- admin auth ----
 
 func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
+	ip, release, ok := s.preAuthAdmit(w, r)
+	if !ok {
+		return
+	}
+	defer release()
 	var req struct {
 		// Username is accepted but not verified: single-admin deployment.
 		// It exists so browsers offer to save the credential (the login
@@ -1135,6 +1237,7 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword(s.adminHash, []byte(req.Password)); err != nil {
+		s.preAuth.recordFail(ip)
 		writeErr(w, 401, "bad password")
 		return
 	}
@@ -1799,11 +1902,17 @@ func (s *Server) handleAdminApprove(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "approve failed")
 		return
 	}
-	// An approved message becomes visible: wake SSE subscribers (§4.4b).
-	// Rejected messages stay invisible; no wake-up needed.
+	// An approved message becomes visible: wake only its targets. Rejected
+	// messages stay invisible; only the projector/console need to know.
 	if req.Approve {
-		s.notifyStream()
+		if m, err := s.st.GetBySeq(req.Seq); err == nil && m != nil {
+			s.notifyMessageTargets(m.Recipient, m.RootID, m.Sender)
+		}
 	}
+	s.notifyWork()
+	s.notifyAdminEvent("message.approved", map[string]any{
+		"seq": req.Seq, "approve": req.Approve,
+	})
 	action := "message.approved"
 	if !req.Approve {
 		action = "message.rejected"

@@ -161,9 +161,9 @@ same cursor files, same exit codes. Pick ONE.
   (direct+broadcast+room/approval/ack) stays in SQL and can never leak. Slow consumers are dropped
   (buffer 1 ping); reconnects replay from cursor — nothing lost.
 - **The keepalive comment is not a wake-up**: the ticker writes `: ping` and does *not* re-query. A
-  write path that stores a message without calling `notifyStream()` therefore stays invisible to
-  every SSE subscriber until its stream reconnects — which is exactly how v0.14.0 shipped a console
-  whose messages no assistant ever saw. Hence:
+  write path that stores a message without calling the wake helper (`notifyMessageTargets` /
+  `notifyPeers`) therefore stays invisible to every SSE subscriber until its stream reconnects —
+  which is exactly how v0.14.0 shipped a console whose messages no assistant ever saw. Hence:
 - Publish points (all of them): `POST /messages` 200-path (held 202 excluded), `POST /admin/messages`
   (§9.5, console sends), room roster notices (§6.8), and admin approve (held→visible). A regression
   test holds a stream open and requires an operator message to arrive mid-connection.
@@ -172,6 +172,14 @@ same cursor files, same exit codes. Pick ONE.
   Mid-stream token revoke / suspension drops the connection on next wake-up (reconnect → 401).
 - Long-lived streams need no `WriteTimeout` (server disables it; hub buffer caps slow clients).
   caddy passes SSE through with default config.
+- **ADR-0008 transport contract (Phase 1):** wake-ups are directed (`NotifyPeers`: recipient +
+  open-ticket subscribers; rooms wake their members; only `to=*` broadcasts). `exclusive=1` fences
+  older generations with `4409 SUPERSEDED`; `mode=scope_head` enforces per-scope FIFO via
+  `ScopeHead` and a per-connection `emitted` map; `stream_write_timeout_secs` bounds each frame
+  (`4408`); shutdown drains with `4503`; `event: control` frames carry the close reason.
+  `GET /admin/events/stream` is the operator-only `AdminHub` feed. `relay-tail` adds a read
+  watchdog, full-jitter reconnect and control-frame handling. Pre-auth admission is bounded per
+  source IP by `max_pre_auth_per_ip` / `max_pre_auth_fails_per_min` (only failures count).
 
 ### 4.5 Presence (`internal/presence`)
 

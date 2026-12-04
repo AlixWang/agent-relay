@@ -15,8 +15,10 @@ GET    /messages?for=<id>&since=<seq>
                                    → 兼容旧接收端的增量模式：{ ok, items: [...], next_since }
 GET    /messages/room?room=grp_<slug>&limit=<n>   （只读回看群聊最新记录，仅群成员，§7.8）
                                    → { ok, room, items: [...] }（旧到新；不含别人的私聊回复）
-GET    /messages/stream?for=<id>&since=<seq>   （SSE，§4.4b 推送：backlog 回放 + live 帧，需鉴权）
-                                   → text/event-stream，帧 `id/event: message/retry/data`，保活 `: ping`
+GET    /messages/stream?for=<id>&since=<seq>[&mode=cursor|scope_head][&exclusive=1][&conn_id=<label>]
+                                   （SSE，§4.4b 推送：backlog 回放 + live 帧，需鉴权；默认 cursor 100% 兼容）
+                                   → text/event-stream，帧 `id/event: message/retry/data`，保活 `: ping`；
+                                     `event: control` 携带 close 码 4401/4403/4408/4409/4426/4429/4503（ADR-0008）
 POST   /ack         { message_id, by } | { ids: [...], by }   → { ok, acked, skipped? }
 POST   /heartbeat   { id, protocol_version?, capabilities?, prompt_version?, profile?,
                       client_version?, client_rev?, script_kind?, script_version?,
@@ -139,7 +141,8 @@ POST /admin/prompts { agent_type, peer_id?, invite_code?|create_invite } → { c
 GET  /admin/rooms?archived=1 → 含已解散（软删除）的房间
 POST /admin/rooms/{id}/dissolve → 解散群聊（软删除）：先发系统通知，再归档；幂等
 GET  /admin/stats → db 体积/max_seq/在线数/协议版本/receiver_rev/inbox_unread；Muse 服务启用时另带 muse_authorized/muse_ok/muse_needs_reauth/muse_auto_wake；工作项投影启用时另带 work_ready/open_tickets/attention_tickets
-GET  /admin/health → { ok, work{ready,last_error}, effects{pending,due,failed,kinds{kind{pending,due,failed,last_error}},last_error}, policy_version, policy_rules }（Phase 3）
+GET  /admin/health → { ok, work{ready,last_error}, effects{pending,due,failed,kinds{kind{pending,due,failed,last_error}},last_error}, policy_version, policy_rules, stream{connected_peers,active_streams,fenced_total,write_timeouts_total,pre_auth_rejected_total,draining} }（Phase 3 / ADR-0008）
+GET  /admin/events/stream → text/event-stream（admin SSE）：`event: admin` 数据 `{event,data,ts}`（message.created/message.acked/message.approved/ticket.updated/resource.*），`event: control` 携带 DRAINING 4503
 GET  /admin/tickets?stage=&state=&assignee=&q=&page=&page_size= → 工作项列表（只读投影；stage=attention 表示 person/*）
 GET  /admin/attention?page=&page_size= → { ready, counts{stage→n}, items[] }：待审批/待答复/阻塞/执行者离线
 POST /admin/tickets/{id}/reassign { assignee, lease_secs? } → { ok, ticket }：结束旧 assignment，开启新 pending；lease 到期后 assignment 结束并要求显式改派（Phase 2）

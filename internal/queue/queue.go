@@ -166,7 +166,7 @@ func (s *Service) Send(req *SendRequest, now int64) (int64, bool, string, error)
 	if verdict.Held {
 		approvalState = "pending"
 	}
-	seq, err := s.st.InsertMessage(&store.Message{
+	msg := &store.Message{
 		ID:               req.ID,
 		Sender:           req.From,
 		Recipient:        req.To,
@@ -183,25 +183,25 @@ func (s *Service) Send(req *SendRequest, now int64) (int64, bool, string, error)
 		Detail:           req.Detail,
 		Decision:         req.Decision,
 		ExpiresAt:        expiresAt,
-	})
+	}
+	var seq int64
+	if kind == "permission_request" {
+		// Message + permission row in one transaction: a crash between the
+		// two used to leave a request the CAS could never decide.
+		seq, err = s.st.InsertMessageWithPermission(msg, &store.PermissionRequest{
+			RequestID: req.ID, Thread: verdict.RootID,
+			Requester: req.From, Approver: req.To, Status: "pending",
+			Op: req.Op, Target: req.Target, Detail: req.Detail,
+			CreatedAt: now, ExpiresAt: expiresAt,
+		})
+	} else {
+		seq, err = s.st.InsertMessage(msg)
+	}
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return 0, false, "", &guard.Rejection{Code: "duplicate_id", Reason: "sender already used id " + req.ID}
 		}
 		return 0, false, "", err
-	}
-	if kind == "permission_request" {
-		if err := s.st.CreatePermissionRequest(&store.PermissionRequest{
-			RequestID: req.ID, Thread: verdict.RootID,
-			Requester: req.From, Approver: req.To, Status: "pending",
-			Op: req.Op, Target: req.Target, Detail: req.Detail,
-			CreatedAt: now, ExpiresAt: expiresAt,
-		}); err != nil {
-			// The message row is already in; a permission row failure is
-			// a server error, not a silent half-write — surface 500 via
-			// the generic path (no Rejection code).
-			return 0, false, "", fmt.Errorf("permission row: %w", err)
-		}
 	}
 	s.guard.RecordHit(req.From, now)
 	auditAction := "message.sent"

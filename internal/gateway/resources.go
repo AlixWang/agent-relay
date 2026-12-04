@@ -15,6 +15,7 @@ import (
 	"github.com/AlixWang/agent-relay/internal/queue"
 	"github.com/AlixWang/agent-relay/internal/resources"
 	"github.com/AlixWang/agent-relay/internal/store"
+	"github.com/AlixWang/agent-relay/internal/stream"
 )
 
 // Resource hub (DESIGN §4.12, ADR 0004/0005/0006). Agent read routes are
@@ -334,6 +335,7 @@ func (s *Server) handleAdminResourcePut(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	s.auditResource("resource.put", detail)
+	s.notifyResourcesUpdate("*")
 	writeJSON(w, 200, map[string]any{"ok": true, "resource": v})
 }
 
@@ -350,6 +352,7 @@ func (s *Server) handleAdminResourceDelete(w http.ResponseWriter, r *http.Reques
 		s.mcp.InvalidateSecret(name)
 	}
 	s.auditResource("resource.deleted", fmt.Sprintf("kind=%s name=%s", kind, name))
+	s.notifyResourcesUpdate("*")
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -374,6 +377,7 @@ func (s *Server) handleAdminResourceGrant(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.auditResource("resource.granted", fmt.Sprintf("kind=%s name=%s peer=%s", kind, name, peer))
+	s.notifyResourcesUpdate(peer)
 	out := map[string]any{"ok": true}
 	if kind == resources.KindMCP {
 		// Granted anyway; the console tells the operator what else to grant.
@@ -394,6 +398,7 @@ func (s *Server) handleAdminResourceRevoke(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	s.auditResource("resource.revoked", fmt.Sprintf("kind=%s name=%s peer=%s", kind, name, peer))
+	s.notifyResourcesUpdate(peer)
 	out := map[string]any{"ok": true}
 	if kind == resources.KindSecret {
 		// Revocation cannot reach copies already on the assistant's host.
@@ -455,7 +460,9 @@ func (s *Server) notifyResourceSubmission(peerID string) {
 		ID: auth.NewMessageID("sys"), To: auth.OperatorID, From: auth.SystemID,
 		Kind: "system", Payload: text,
 	}, now); err == nil {
-		s.notifyStream()
+		s.notifyAdminEvent("resource.submitted", map[string]any{
+			"peer": peerID, "pending": pending,
+		})
 	}
 }
 
@@ -469,8 +476,23 @@ func (s *Server) notifyResourceTakedown(peerID string) {
 		ID: auth.NewMessageID("sys"), To: auth.OperatorID, From: auth.SystemID,
 		Kind: "system", Payload: text,
 	}, now); err == nil {
-		s.notifyStream()
+		s.notifyAdminEvent("resource.takedown_requested", map[string]any{"peer": peerID})
 	}
+}
+
+// notifyResourcesUpdate nudges the affected peer(s) after a manifest change.
+// A resource nudge is advisory: the receiver re-queries /resources/current,
+// so "*" is safe and cheaper than resolving every grant on the write path.
+func (s *Server) notifyResourcesUpdate(peer string) {
+	if s.stream == nil {
+		return
+	}
+	ev := stream.ControlEvent{Type: "nudge", NudgeKind: "resources_update"}
+	if peer == "" || peer == "*" {
+		s.stream.BroadcastControl(ev)
+		return
+	}
+	s.stream.PushControl(peer, ev)
 }
 
 func (s *Server) handleResourceSubmit(w http.ResponseWriter, r *http.Request) {
@@ -737,6 +759,7 @@ func (s *Server) handleAdminResourceSubmissionApprove(w http.ResponseWriter, r *
 		return
 	}
 	s.auditResource("resource.approved", fmt.Sprintf("submission=%s kind=%s name=%s revision=%s", id, v.Kind, v.Name, v.RevisionID))
+	s.notifyResourcesUpdate("*")
 	writeJSON(w, 200, map[string]any{"ok": true, "resource": v})
 }
 
@@ -861,5 +884,8 @@ func (s *Server) resolveTakedown(w http.ResponseWriter, r *http.Request, approve
 		action = "resource.takedown_approved"
 	}
 	s.auditResource(action, fmt.Sprintf("takedown=%s", id))
+	if approve {
+		s.notifyResourcesUpdate("*")
+	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }

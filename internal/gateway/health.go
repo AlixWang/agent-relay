@@ -30,5 +30,22 @@ func (s *Server) handleAdminHealth(w http.ResponseWriter, r *http.Request) {
 			body["policy_snapshot"] = p
 		}
 	}
+	// Transport health (ADR-0008): live stream counts, fencing/write-timeout
+	// totals and the pre-auth rejection counter. Always present so the
+	// console has a stable shape even before the first stream connects.
+	streamBlock := map[string]any{
+		"connected_peers": 0, "active_streams": 0,
+		"fenced_total": int64(0), "write_timeouts_total": int64(0),
+		"pre_auth_rejected_total": s.preAuth.RejectedTotal(), "draining": false,
+	}
+	if s.stream != nil {
+		st := s.stream.Stats()
+		streamBlock["connected_peers"] = st.ConnectedPeers
+		streamBlock["active_streams"] = st.ActiveStreams
+		streamBlock["fenced_total"] = st.FencedTotal
+		streamBlock["write_timeouts_total"] = st.WriteTimeoutsTotal
+		streamBlock["draining"] = st.Draining
+	}
+	body["stream"] = streamBlock
 	writeJSON(w, 200, body)
 }

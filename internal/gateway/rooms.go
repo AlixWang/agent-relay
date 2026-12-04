@@ -95,7 +95,12 @@ func (s *Server) operatorSend(send *queue.SendRequest) (int64, bool, string, err
 		return 0, false, "", err
 	}
 	if !held {
-		s.notifyStream()
+		s.notifyMessageTargets(send.To, rootID, send.From)
+		s.notifyWork()
+		s.notifyAdminEvent("message.created", map[string]any{
+			"seq": seq, "id": send.ID, "from": send.From, "to": send.To,
+			"kind": send.Kind, "thread": rootID, "console": true,
+		})
 		if send.Kind == "" || send.Kind == "task" {
 			if s.muse != nil && send.To != "*" && send.To != auth.OperatorID && send.To != auth.SystemID && !strings.HasPrefix(send.To, "grp_") {
 				s.muse.MaybeWakeForTask(send.To)
@@ -438,7 +443,11 @@ func (s *Server) roomNotice(roomID, text string) {
 		Kind: "system", Payload: text,
 	}, time.Now().Unix())
 	if err == nil {
-		s.notifyStream()
+		s.notifyMessageTargets(roomID, roomID, auth.SystemID)
+		s.notifyWork()
+		s.notifyAdminEvent("message.created", map[string]any{
+			"from": auth.SystemID, "to": roomID, "kind": "system", "thread": roomID,
+		})
 	}
 }
 

@@ -88,6 +88,16 @@ type Config struct {
 	// hold instead of short-polling. Zero disables the corresponding knob.
 	StreamKeepaliveSecs int `toml:"stream_keepalive_secs"`
 	StreamMaxPerPeer    int `toml:"stream_max_per_peer"`
+	// StreamWriteTimeoutSecs bounds one SSE frame write (ADR-0008). A stuck
+	// TCP peer would otherwise hold a handler forever; the deadline turns it
+	// into a counted write timeout. 0 disables the deadline (old behaviour).
+	StreamWriteTimeoutSecs int `toml:"stream_write_timeout_secs"`
+	// Pre-auth admission budget (ADR-0008): per source IP, how many
+	// register/login/bearer-authentication requests may be in flight, and
+	// how many authentication failures per rolling minute are tolerated.
+	// 0 disables the corresponding limit.
+	MaxPreAuthPerIP       int `toml:"max_pre_auth_per_ip"`
+	MaxPreAuthFailsPerMin int `toml:"max_pre_auth_fails_per_min"`
 
 	// Assistant profile (§8.7): self-reported capabilities + usual tasks.
 	// The server nudges online peers to refresh via heartbeat when the
@@ -178,6 +188,9 @@ func Default() *Config {
 		ScriptsUpdateEnabled:         true,
 		StreamKeepaliveSecs:          20,
 		StreamMaxPerPeer:             3,
+		StreamWriteTimeoutSecs:       10,
+		MaxPreAuthPerIP:              16,
+		MaxPreAuthFailsPerMin:        30,
 		ProfileRefreshDays:           7,
 		MaxRoomMembers:               16,
 		RoomFuseMaxMessages:          60,
@@ -236,6 +249,8 @@ func Load(path string) (*Config, error) {
 		"resource_pending_ttl_days": true, "resource_notify_batch_secs": true,
 		"scripts_update_enabled": true,
 		"stream_keepalive_secs":  true, "stream_max_per_peer": true,
+		"stream_write_timeout_secs": true,
+		"max_pre_auth_per_ip":       true, "max_pre_auth_fails_per_min": true,
 		"profile_refresh_days": true,
 		"max_room_members":     true, "room_fuse_max_messages": true,
 		"room_fuse_window_secs": true,
@@ -340,6 +355,15 @@ func (c *Config) Validate() error {
 	}
 	if c.StreamMaxPerPeer < 0 {
 		return fmt.Errorf("stream_max_per_peer must be >= 0")
+	}
+	if c.StreamWriteTimeoutSecs < 0 || c.StreamWriteTimeoutSecs > 120 {
+		return fmt.Errorf("stream_write_timeout_secs must be 0-120")
+	}
+	if c.MaxPreAuthPerIP < 0 {
+		return fmt.Errorf("max_pre_auth_per_ip must be >= 0")
+	}
+	if c.MaxPreAuthFailsPerMin < 0 {
+		return fmt.Errorf("max_pre_auth_fails_per_min must be >= 0")
 	}
 	if c.ProfileRefreshDays < 0 {
 		return fmt.Errorf("profile_refresh_days must be >= 0")

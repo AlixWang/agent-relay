@@ -91,6 +91,20 @@ scripts_update_enabled = true
 stream_keepalive_secs = 20
 stream_max_per_peer = 3
 
+# Per-frame write deadline for SSE (ADR-0008). A client that stops reading
+# must not pin a handler forever; a missed deadline is counted in
+# /admin/health stream.write_timeouts_total and the stream is dropped.
+# 0 disables the deadline (legacy behaviour, not recommended).
+stream_write_timeout_secs = 10
+
+# Pre-authentication admission budget (ADR-0008), per source IP. The first
+# bounds concurrent /register, /admin/login and bearer-authentication work;
+# the second bounds authentication failures in a rolling 60s window. Only
+# invalid credentials are counted, never a legitimate request. Over budget
+# answers 429 + Retry-After. 0 disables the corresponding limit.
+max_pre_auth_per_ip = 16
+max_pre_auth_fails_per_min = 30
+
 # Assistant profile (DESIGN §8.7): heartbeat nudges a refresh when the
 # self-intro is older than this. 0 disables the nudge.
 profile_refresh_days = 7

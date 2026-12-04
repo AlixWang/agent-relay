@@ -41,6 +41,12 @@ type Service struct {
 	lastErr     string
 	cursor      int64
 	lastRefresh int64
+
+	// wake is an event-driven poke: a new message becomes a work item in
+	// milliseconds instead of waiting for the 2s fallback tick. Capacity 1
+	// coalesces bursts; the ticker remains the liveness floor for lease
+	// expiry and the 30s open-ticket refresh.
+	wake chan struct{}
 }
 
 // New creates a projection service. onlineSecs is the presence window used
@@ -50,6 +56,7 @@ func New(st store.Store, onlineSecs int64) *Service {
 		st:         st,
 		onlineSecs: onlineSecs,
 		now:        func() int64 { return time.Now().Unix() },
+		wake:       make(chan struct{}, 1),
 	}
 }
 
@@ -141,16 +148,46 @@ func (s *Service) Rebuild(ctx context.Context) error {
 func (s *Service) loop(ctx context.Context) {
 	t := time.NewTicker(2 * time.Second)
 	defer t.Stop()
+	wake := s.wakeChan()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-wake:
+			if err := s.Pass(ctx); err != nil {
+				s.setErr(err)
+				log.Printf("work: pass: %v", err)
+			}
 		case <-t.C:
 			if err := s.Pass(ctx); err != nil {
 				s.setErr(err)
 				log.Printf("work: pass: %v", err)
 			}
 		}
+	}
+}
+
+// wakeChan returns the wake channel, initializing it for a zero-value
+// Service. All access goes through mu so a concurrent Notify is safe.
+func (s *Service) wakeChan() chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.wake == nil {
+		s.wake = make(chan struct{}, 1)
+	}
+	return s.wake
+}
+
+// Notify asks the projector to run a pass now. Non-blocking and idempotent:
+// a burst of messages coalesces into one pass, which drains the whole backlog.
+func (s *Service) Notify() {
+	if s == nil {
+		return
+	}
+	wake := s.wakeChan()
+	select {
+	case wake <- struct{}{}:
+	default:
 	}
 }
 
@@ -570,8 +607,20 @@ func (s *Service) Reassign(id int64, assignee string, leaseSecs int64) (*TicketV
 func (s *Service) decorate(items []*store.Ticket) []*TicketView {
 	now := s.now()
 	out := make([]*TicketView, 0, len(items))
+	if len(items) == 0 {
+		return out
+	}
+	ids := make([]int64, 0, len(items))
 	for _, t := range items {
-		assignments, _ := s.st.ListAssignments(t.ID)
+		ids = append(ids, t.ID)
+	}
+	// Three batched queries instead of three per ticket: the console list is
+	// the hot path and a 200-ticket page used to issue 600 queries.
+	assignmentsBy, _ := s.st.ListAssignmentsByTickets(ids)
+	subsBy, _ := s.st.ListSubscriptionsByTickets(ids)
+	mandatesBy, _ := s.st.ListMandatesByTickets(ids)
+	for _, t := range items {
+		assignments := assignmentsBy[t.ID]
 		latest := (*store.TicketAssignment)(nil)
 		if n := len(assignments); n > 0 {
 			latest = assignments[n-1]
@@ -590,9 +639,8 @@ func (s *Service) decorate(items []*store.Ticket) []*TicketView {
 			Ticket: *t, EffectiveStage: stage, Attention: attention,
 			AssigneeOnline: online, LeaseExpired: leaseExpired,
 			Assignment: current, Assignments: assignments,
+			Subscriptions: subsBy[t.ID], Mandate: mandatesBy[t.ID],
 		}
-		v.Subscriptions, _ = s.st.TicketSubscriptions(t.ID)
-		v.Mandate, _ = s.st.GetMandate(t.ID)
 		out = append(out, v)
 	}
 	return out

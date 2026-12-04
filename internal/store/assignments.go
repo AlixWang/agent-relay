@@ -189,3 +189,68 @@ func (s *sqliteStore) ReassignTicket(cmd AssignmentCommand) (*TicketAssignment, 
 	id, _ := res.LastInsertId()
 	return s.GetAssignment(id)
 }
+
+// batchChunk bounds one IN (...) list. SQLite's default parameter cap is 999;
+// 400 keeps three such lists safely under it and is far above any console page.
+const batchChunk = 400
+
+// chunkIDs splits ids into deterministic chunks, dropping duplicates so one
+// ticket never appears twice in a query.
+func chunkIDs(ids []int64) [][]int64 {
+	seen := make(map[int64]struct{}, len(ids))
+	uniq := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniq = append(uniq, id)
+	}
+	var out [][]int64
+	for len(uniq) > 0 {
+		n := batchChunk
+		if len(uniq) < n {
+			n = len(uniq)
+		}
+		out = append(out, uniq[:n])
+		uniq = uniq[n:]
+	}
+	return out
+}
+
+func idArgs(ids []int64) []any {
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	return args
+}
+
+// ListAssignmentsByTickets batch-loads assignment history for many tickets in
+// one query per chunk. Rows are ordered by ticket_id, id so the caller sees the
+// same history order ListAssignments would produce.
+func (s *sqliteStore) ListAssignmentsByTickets(ticketIDs []int64) (map[int64][]*TicketAssignment, error) {
+	out := map[int64][]*TicketAssignment{}
+	for _, chunk := range chunkIDs(ticketIDs) {
+		rows, err := s.db.Query(assignmentSelect+
+			` WHERE ticket_id IN (`+placeholders(len(chunk))+`) ORDER BY ticket_id, id`,
+			idArgs(chunk)...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			a, err := scanAssignment(rows)
+			if err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[a.TicketID] = append(out[a.TicketID], a)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}

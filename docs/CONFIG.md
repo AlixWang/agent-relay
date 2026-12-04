@@ -42,6 +42,9 @@
 | `scripts_update_enabled` | bool | `true` | watch 脚本自更新下发总开关：peer 上报的 `script_version` 与服务端内嵌脚本不同时，heartbeat 带 `script_update`（§8.9b）。关闭后不再下发，但上报、存储和控制台展示照常——用作 kill-switch |
 | `stream_keepalive_secs` | int | `20` | SSE 保活间隔秒（0=用 20；上限 120，§4.4b） |
 | `stream_max_per_peer` | int | `3` | 单身份并发流上限，超限 `429`（0=用 3，§4.4b） |
+| `stream_write_timeout_secs` | int | `10` | SSE 单帧写超时秒（0=关闭；上限 120）。超时计入 `/admin/health` 的 `stream.write_timeouts_total` 并断开连接，不删消息（ADR-0008） |
+| `max_pre_auth_per_ip` | int | `16` | 每源 IP 同时进行中的预认证请求上限（`/register`、`/admin/login`、Bearer 鉴权）；超限 `429` + `Retry-After: 5`，0=关闭（ADR-0008） |
+| `max_pre_auth_fails_per_min` | int | `30` | 每源 IP 滚动 60s 内允许的认证失败次数；只统计无效 token/错误密码/失败注册，合法请求不计数；超限 `429`，0=关闭（ADR-0008） |
 | `profile_refresh_days` | int | `7` | 简介超期天数：heartbeat 带 `profile_refresh=true` 提醒更新（0=不提醒，§8.7） |
 | `max_room_members` | int | `16` | 单个群聊的成员上限（2-64，§6.8） |
 | `room_fuse_max_messages` | int | `60` | 群聊和 operator 私聊（`op/<peer>`）在窗口内最多消息数，超限 `409 loop_fuse_tripped`；窗口过去即可再发，不会被整线程熔断锁死 |

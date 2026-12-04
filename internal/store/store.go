@@ -238,6 +238,10 @@ type Store interface {
 	DeleteInvite(codeHash string) error
 	// messages
 	InsertMessage(m *Message) (int64, error)
+	// InsertMessageWithPermission inserts a message and its permission row in
+	// one transaction: either both exist or neither does. This closes the
+	// half-write window between InsertMessage and CreatePermissionRequest.
+	InsertMessageWithPermission(m *Message, pr *PermissionRequest) (int64, error)
 	GetBySenderID(sender, id string) (*Message, error)
 	GetBySeq(seq int64) (*Message, error)
 	GetByIDAnySender(id string) ([]*Message, error)
@@ -295,6 +299,9 @@ type Store interface {
 	GetAssignment(id int64) (*TicketAssignment, error)
 	LatestAssignment(ticketID int64) (*TicketAssignment, error)
 	ListAssignments(ticketID int64) ([]*TicketAssignment, error)
+	// ListAssignmentsByTickets batch-loads assignment history for many tickets
+	// (one query per 400 ids) so the console projection has no N+1.
+	ListAssignmentsByTickets(ticketIDs []int64) (map[int64][]*TicketAssignment, error)
 	EnsureAssignment(cmd AssignmentCommand) (*TicketAssignment, error)
 	MarkAssignmentRunning(ticketID, now int64) error
 	EndAssignments(ticketID int64, reason string, now int64) error
@@ -302,11 +309,18 @@ type Store interface {
 	ReassignTicket(cmd AssignmentCommand) (*TicketAssignment, error)
 	SubscribeTicket(ticketID int64, threadRoot, mode string, now int64) error
 	TicketSubscriptions(ticketID int64) ([]*TicketSubscription, error)
+	// ListSubscriptionsByTickets batch-loads subscriptions for many tickets.
+	ListSubscriptionsByTickets(ticketIDs []int64) (map[int64][]*TicketSubscription, error)
+	// SubscribedAssigneesByThread returns the distinct assignees of open
+	// tickets that follow rootID. Used for precise SSE wake-ups.
+	SubscribedAssigneesByThread(rootID string) ([]string, error)
 	PeerInThread(rootID, peerID string) (bool, error)
 	UpsertPolicyVersion(version, rules string, now int64) error
 	GetPolicyVersion(version string) (*PolicyVersion, error)
 	CreateMandate(m *Mandate) error
 	GetMandate(ticketID int64) (*Mandate, error)
+	// ListMandatesByTickets batch-loads mandates for many tickets.
+	ListMandatesByTickets(ticketIDs []int64) (map[int64]*Mandate, error)
 	EnqueueEffect(kind, key, payload string, now int64) error
 	DueEffects(now int64, limit int) ([]*Effect, error)
 	CompleteEffect(id int64) error
@@ -1133,13 +1147,57 @@ func boolToInt(b bool) int {
 func (s *sqliteStore) InsertMessage(m *Message) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	res, err := s.db.Exec(`INSERT INTO messages(id,sender,recipient,kind,in_reply_to,root_id,requires_approval,approval_state,payload,created_at,status,op,target,detail,decision,expires_at,scope)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, m.ID, m.Sender, m.Recipient, m.Kind, m.InReplyTo, m.RootID, boolToInt(m.RequiresApproval), m.ApprovalState, m.Payload, m.CreatedAt,
-		m.Status, m.Op, m.Target, m.Detail, m.Decision, m.ExpiresAt, ScopeKey(m))
+	res, err := insertMessageRow(s.db, m)
 	if err != nil {
 		return 0, err
 	}
 	return res.LastInsertId()
+}
+
+// InsertMessageWithPermission writes the message and its permission request in
+// one transaction. The store holds a single SQLite connection (SetMaxOpenConns(1)),
+// so every statement inside the transaction must go through tx — issuing a
+// query on s.db before Commit would deadlock.
+func (s *sqliteStore) InsertMessageWithPermission(m *Message, pr *PermissionRequest) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	res, err := insertMessageRow(tx, m)
+	if err != nil {
+		return 0, err
+	}
+	if pr != nil {
+		if err := insertPermissionRequestRow(tx, pr); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+// sqlExecer is the subset shared by *sql.DB and *sql.Tx, so the insert SQL
+// exists once and the transactional and non-transactional paths cannot drift.
+type sqlExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+func insertMessageRow(e sqlExecer, m *Message) (sql.Result, error) {
+	return e.Exec(`INSERT INTO messages(id,sender,recipient,kind,in_reply_to,root_id,requires_approval,approval_state,payload,created_at,status,op,target,detail,decision,expires_at,scope)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, m.ID, m.Sender, m.Recipient, m.Kind, m.InReplyTo, m.RootID, boolToInt(m.RequiresApproval), m.ApprovalState, m.Payload, m.CreatedAt,
+		m.Status, m.Op, m.Target, m.Detail, m.Decision, m.ExpiresAt, ScopeKey(m))
+}
+
+func insertPermissionRequestRow(e sqlExecer, pr *PermissionRequest) error {
+	_, err := e.Exec(`INSERT INTO permission_requests(request_id,thread,requester,approver,status,op,target,detail,created_at,expires_at,decided_at,decision_id)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, pr.RequestID, pr.Thread, pr.Requester, pr.Approver, pr.Status,
+		pr.Op, pr.Target, pr.Detail, pr.CreatedAt, pr.ExpiresAt, pr.DecidedAt, pr.DecisionID)
+	return err
 }
 
 func scanMessage(rows *sql.Rows) (*Message, error) {
@@ -2014,10 +2072,7 @@ func (s *sqliteStore) LastHandshakeTs(rootID, sender, status string) (int64, err
 func (s *sqliteStore) CreatePermissionRequest(pr *PermissionRequest) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.db.Exec(`INSERT INTO permission_requests(request_id,thread,requester,approver,status,op,target,detail,created_at,expires_at,decided_at,decision_id)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, pr.RequestID, pr.Thread, pr.Requester, pr.Approver, pr.Status,
-		pr.Op, pr.Target, pr.Detail, pr.CreatedAt, pr.ExpiresAt, pr.DecidedAt, pr.DecisionID)
-	return err
+	return insertPermissionRequestRow(s.db, pr)
 }
 
 func (s *sqliteStore) GetPermissionRequest(requestID string) (*PermissionRequest, error) {

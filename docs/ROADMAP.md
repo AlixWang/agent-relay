@@ -97,3 +97,37 @@ reassign + lease 到期回收 + `waiting|ready|failed|dropped`（dropped 终态�
 - [x] 线程导出（UI 审计导出 JSON；归档 JSONL 在 `data_dir/archive/`）
 - [ ] Postgres driver 实现（接口已留，需真实需求再做）
 - [ ] NATS/Redis 评估（见上 §1，仅 worker-pool 触发）
+
+## 8. Orca 对标架构演进（Phase 0–5）
+
+**蓝图：** `docs/ORCA.md`（采纳/适配/拒绝矩阵、边界与失败模式）。
+**契约：** ADR-0008（Relay 传输契约与连接围栏）、ADR-0009（多 Agent 编排与
+Assignment 代际围栏）。
+
+| 阶段 | 内容 | 状态 |
+|---|---|---|
+| **Phase 0** | `docs/ORCA.md` + ADR-0008/0009 + 本节 | ✅ 已实现（`feat/orca-arch-upgrade`） |
+| **Phase 1** | Relay 传输韧性：CloseCode/ControlEvent、定向 `NotifyPeers`、`exclusive` 代际围栏（`4409`）、单帧写超时（`4408`）、优雅 `DRAINING`（`4503`）、预认证接入配额、`mode=scope_head` FIFO、`AdminHub` + `/admin/events/stream`、`relay-tail` 读看门狗/全抖动/控制帧、`InsertMessageWithPermission` 事务、批量投影去 N+1 | ✅ 已实现（本分支） |
+| **Phase 2** | `Run` + `Task DAG`：`ticket_deps`、`delivery_gate='deps_waiting'`、环检测、依赖完成后唤醒、控制台 DAG 视图 | 规划（ADR-0009 §1） |
+| **Phase 3** | Assignment 代际鉴权（修复 `guard.go` 静态 `task.Recipient` 的改派权限倒挂）、连续失败熔断（3 次 → `circuit_broken`）、`max_delegation_depth`、三态 liveness（`live\|exited\|unverifiable`，静默超时不盲目重派） | 规划（ADR-0009 §2–5） |
+| **Phase 4** | Ticket 级 `Decision Gate`（待批/待决期间租约暂停与顺延）、结构化拒绝回执（`code`/`effects_applied`/`retryable`/`next_steps`/`data` + `next_action`）、`Idempotency-Key` 安全重放（`X-Idempotency-Replay: 1`） | 规划（ADR-0009 §6–8） |
+| **Phase 5** | 运维收口：fenced/write-timeout/replay 指标、fleet 灰度顺序、迁移与弃用策略、控制台可观测性 | 规划 |
+
+**Phase 1 的明确边界：**
+
+- 不改 `protocol_version`，不改 `PromptVersion` / `internal/prompts/templates/*.tmpl`；
+- `GET /messages/stream?for=X&since=Y` 保持 100% 兼容（默认 `mode=cursor`）；
+- Hub 仍是单进程内存：重启只断流，不丢消息；客户端按游标/水位重放；
+- 定向唤醒只影响延迟，不影响可见性；路由仍由 `visibilityExpr` 决定；
+- 写超时/慢消费者只断连接，不删消息；
+- `stream_write_timeout_secs=0`、`max_pre_auth_per_ip=0`、
+  `max_pre_auth_fails_per_min=0` 均可恢复旧行为。
+
+**Phase 2–5 的硬约束：** 单二进制、SQLite、`curl`-native；不引入 Director/多 Cell
+集群、Terraform Fence Broker、服务端 Git Worktree/PTY 托管或 WebSocket/X25519 传输
+（详见 `docs/ORCA.md` §3.2）。
+
+**Phase 1 实现索引：** 见 `docs/ORCA.md` §6.2；关键测试为
+`internal/stream/stream_test.go`、`internal/gateway/admission_test.go`、
+`internal/gateway/stream_test.go`、`internal/queue/queue_test.go`、
+`internal/work/projector_test.go`、`cmd/relay-tail/main_test.go`。

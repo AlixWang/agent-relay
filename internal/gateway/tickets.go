@@ -153,6 +153,12 @@ func (s *Server) handleAdminReassign(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "ticket not found")
 		return
 	}
+	// The new assignee must learn about the work immediately; the old
+	// assignee's stream stays untouched (it no longer owns the ticket).
+	s.notifyPeers(req.Assignee)
+	s.notifyAdminEvent("ticket.updated", map[string]any{
+		"id": id, "assignee": req.Assignee, "stage": t.Stage, "state": t.State,
+	})
 	writeJSON(w, 200, map[string]any{"ok": true, "ticket": t})
 }
 
