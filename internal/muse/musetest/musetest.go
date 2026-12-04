@@ -239,10 +239,13 @@ func (s *Server) serve(ws *websocket.Conn, handler func(Request) Response,
 		s.mu.Unlock()
 
 		if streamHandler != nil {
-			em := &Emitter{streamID: req.StreamID, write: emit}
+			ready := make(chan struct{})
+			em := &Emitter{streamID: req.StreamID, ready: ready, write: emit}
 			resp := streamHandler(req, em)
 			resp.streamID = req.StreamID
-			if err := w.write(resp); err != nil {
+			err := w.write(resp)
+			close(ready)
+			if err != nil {
 				return err
 			}
 			continue
@@ -256,15 +259,20 @@ func (s *Server) serve(ws *websocket.Conn, handler func(Request) Response,
 }
 
 // Emitter writes additional response/body_chunk frames for one stream. It is
-// safe to call from any goroutine and after the handler has returned.
+// safe to call from any goroutine; emits wait until the handler's initial
+// response frame has been written so chunks never race ahead of headers.
 type Emitter struct {
 	streamID int64
+	ready    <-chan struct{}
 	write    func(Response) error
 }
 
 func (e *Emitter) Emit(resp Response) error {
 	if e == nil {
 		return errors.New("mock: nil emitter")
+	}
+	if e.ready != nil {
+		<-e.ready
 	}
 	resp.streamID = e.streamID
 	return e.write(resp)
