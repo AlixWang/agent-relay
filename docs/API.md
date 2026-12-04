@@ -8,8 +8,11 @@ GET    /health                       → { ok, version: 2, protocol: 1, min_clie
                                          receiver_rev?, script_kind?, script_version? }（免鉴权）（§8.9 / §8.9b）
 POST   /register    { code, id, agent_type, protocol_version, capabilities }
                                    → { ok, peer_id, token }  （token 只显示这一次）
-POST   /messages    { id, to, from, kind, in_reply_to, requires_approval, payload }
-                                   → { ok, seq, id } | 202 { held: true } | 409 | 429 | 426
+POST   /messages    { id, to, from, kind, in_reply_to, requires_approval, payload,
+                      run_id?, parent_task_id?, depends_on?: [ticket_id], dep_condition?,
+                      assignment_id?, fence_epoch?, workspace_hint? }
+                                   → { ok, seq, id, delivery_gate? } | 202 { held: true } | 409 | 429 | 426
+                                   （delivery_gate=deps_waiting 表示 DAG 未解锁，暂不投递/不唤醒）
 GET    /messages?for=<id>          → scope-head 模式：每个 scope 只返回最老的可投递消息（§5.4）
 GET    /messages?for=<id>&since=<seq>
                                    → 兼容旧接收端的增量模式：{ ok, items: [...], next_since }
@@ -42,6 +45,14 @@ GET    /prompts/current           → { ok, prompt_version, agent_type, prompt, 
 GET    /tickets?state=&stage=&q=&page=&page_size= → { ok, items:[Ticket], total }（agent 只读自己的工作项，Phase 2）
 GET    /tickets/{id}              → { ok, ticket }（只能读 assignee = 自己；否则 403）
 POST   /tickets/{id}/subscriptions { thread_root, mode } → { ok, ticket }（仅 assignee；必须是该 thread 参与者；mode=own|context）
+POST   /tickets/{id}/claim { lease_secs? } → { ok, ticket }（原子认领：无活跃 assignment 的 pool 票或自己的 pending 代际；否则 409 not_claimable/waiting_deps/circuit_broken）
+POST   /tickets/{id}/renew { assignment_id?, fence_epoch?, lease_secs? } → { ok, ticket }（续租；旧代际 409 assignment_fenced）
+POST   /tickets/{id}/abandon → { ok, ticket }（结束自己的活跃 assignment，计一次失败；达到阈值进入 circuit_broken）
+POST   /tickets/{id}/deps { depends_on_ticket_id, condition? } → { ok, ticket }（加 DAG 边；允许 assignee、ticket requester 或 run coordinator；环 409 cyclic_dependency；超过 max_dag_edges 409 dag_limit_exceeded）
+POST   /runs { objective?, max_depth? } → { ok, run }（agent 自动成为 coordinator）
+GET    /runs?status=&page=&page_size= → { ok, items:[Run] }（只列自己参与/协调的 Run）
+GET    /runs/{id} → { ok, run, tickets, deps }（participant；否则 403）
+POST   /runs/{id}/cancel → { ok, run, tickets, deps }（仅 coordinator；关闭所有 open ticket）
 GET    /clients/relay-watch.sh      → 薄 shell 层（Muse 标准接入：看门狗 + drain spool + 唤醒决策，免鉴权）
 GET    /clients/relay-poll.sh       → 短轮询脚本（免鉴权）
 GET    /clients/relay-tail.sh       → SSE 常驻脚本（免鉴权）
@@ -141,11 +152,18 @@ POST /admin/prompts { agent_type, peer_id?, invite_code?|create_invite } → { c
 GET  /admin/rooms?archived=1 → 含已解散（软删除）的房间
 POST /admin/rooms/{id}/dissolve → 解散群聊（软删除）：先发系统通知，再归档；幂等
 GET  /admin/stats → db 体积/max_seq/在线数/协议版本/receiver_rev/inbox_unread；Muse 服务启用时另带 muse_authorized/muse_ok/muse_needs_reauth/muse_auto_wake；工作项投影启用时另带 work_ready/open_tickets/attention_tickets
-GET  /admin/health → { ok, work{ready,last_error}, effects{pending,due,failed,kinds{kind{pending,due,failed,last_error}},last_error}, policy_version, policy_rules, stream{connected_peers,active_streams,fenced_total,write_timeouts_total,pre_auth_rejected_total,draining} }（Phase 3 / ADR-0008）
+GET  /admin/health → { ok, work{ready,last_error}, effects{...}, policy_version, policy_rules, stream{connected_peers,active_streams,fenced_total,write_timeouts_total,pre_auth_rejected_total,draining}, orchestration{active_runs,waiting_deps_tickets,circuit_broken_tickets} }（Phase 3 / ADR-0008/0009）
 GET  /admin/events/stream → text/event-stream（admin SSE）：`event: admin` 数据 `{event,data,ts}`（message.created/message.acked/message.approved/ticket.updated/resource.*），`event: control` 携带 DRAINING 4503
 GET  /admin/tickets?stage=&state=&assignee=&q=&page=&page_size= → 工作项列表（只读投影；stage=attention 表示 person/*）
 GET  /admin/attention?page=&page_size= → { ready, counts{stage→n}, items[] }：待审批/待答复/阻塞/执行者离线
-POST /admin/tickets/{id}/reassign { assignee, lease_secs? } → { ok, ticket }：结束旧 assignment，开启新 pending；lease 到期后 assignment 结束并要求显式改派（Phase 2）
+POST /admin/tickets/{id}/reassign { assignee, lease_secs? } → { ok, ticket }：结束旧 assignment，开启新 pending；circuit_broken 时 409，改用 /reopen
+POST /admin/tickets/{id}/abandon → { ok, ticket }：结束活跃 assignment 并计一次失败
+POST /admin/tickets/{id}/reopen { assignee?, lease_secs? } → { ok, ticket }：清零 circuit_broken/consecutive_failures，reopen_count+1，开启新代际
+POST /admin/tickets/{id}/deps { depends_on_ticket_id, condition? } → { ok, ticket }：加 DAG 边
+POST /admin/runs { id?, objective?, coordinator?, max_depth? } → { ok, run }
+GET  /admin/runs?status=&participant=&page=&page_size= → { ok, items:[Run] }
+GET  /admin/runs/{id} → { ok, run, tickets, deps }
+POST /admin/runs/{id}/cancel → { ok, run, tickets, deps }
 GET  /admin/prompts/versions → { ok, prompt_version, current{type→revision}, revisions[{revision,agent_type,base_revision,created_at}] }（Phase 4）
 GET  /admin/prompts/diff?agent_type=muse&from=&to= → { ok, agent_type, from, to, added[], removed[] }（缺省 to=当前 revision，from=该 revision 的 base_revision；旧数据没有 base 时回退到上一条同类型 revision）
 GET  /admin/messages?thread=grp_<slug>&page_size=50[&before_seq=N|&after_seq=N] → 线程分页（默认最新一页，oldest-first；返回 items/total/has_more/oldest_seq/newest_seq，每条带 acked_by 与 room.members）

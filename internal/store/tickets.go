@@ -25,6 +25,18 @@ type Ticket struct {
 	LastSender       string `json:"last_sender,omitempty"`
 	LastKind         string `json:"last_kind,omitempty"`
 	LastPreview      string `json:"last_preview,omitempty"`
+	// Orchestration projection (ADR-0009). RunID ties the ticket to a Run;
+	// ParentTicketID/Depth are the delegation chain; DepsState mirrors the
+	// DAG gate (ready|waiting_deps|dep_failed); CircuitBroken stops automatic
+	// re-dispatch until an operator reopens; WorkspaceHint is advisory.
+	RunID               string `json:"run_id,omitempty"`
+	ParentTicketID      int64  `json:"parent_ticket_id,omitempty"`
+	Depth               int    `json:"depth,omitempty"`
+	DepsState           string `json:"deps_state,omitempty"`
+	ConsecutiveFailures int    `json:"consecutive_failures,omitempty"`
+	CircuitBroken       bool   `json:"circuit_broken,omitempty"`
+	ReopenCount         int    `json:"reopen_count,omitempty"`
+	WorkspaceHint       string `json:"workspace_hint,omitempty"`
 }
 
 // TicketFilter narrows the work-item list. Stage accepts an exact stage or
@@ -34,6 +46,7 @@ type TicketFilter struct {
 	State    string
 	Assignee string
 	Q        string
+	RunID    string
 }
 
 // TicketCounts feeds the console badges and /admin/stats.
@@ -49,20 +62,30 @@ func (s *sqliteStore) CreateTicket(t *Ticket) error {
 	if t.Stage == "" {
 		t.Stage = "queued"
 	}
-	_, err := s.db.Exec(`INSERT INTO tickets(id,thread_root,requester,assignee,state,stage,created_at,updated_at,ended_at,last_seq)
-		VALUES(?,?,?,?,?,?,?,?,?,?)
+	if t.DepsState == "" {
+		t.DepsState = "ready"
+	}
+	_, err := s.db.Exec(`INSERT INTO tickets(id,thread_root,requester,assignee,state,stage,created_at,updated_at,ended_at,last_seq,
+		run_id,parent_ticket_id,depth,deps_state,consecutive_failures,circuit_broken,reopen_count,workspace_hint)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO NOTHING`,
 		t.ID, t.ThreadRoot, t.Requester, t.Assignee, t.State, t.Stage,
-		t.CreatedAt, t.UpdatedAt, t.EndedAt, t.LastSeq)
+		t.CreatedAt, t.UpdatedAt, t.EndedAt, t.LastSeq,
+		t.RunID, t.ParentTicketID, t.Depth, t.DepsState, t.ConsecutiveFailures,
+		boolToInt(t.CircuitBroken), t.ReopenCount, t.WorkspaceHint)
 	return err
 }
 
 func (s *sqliteStore) UpdateTicket(t *Ticket) error {
 	_, err := s.db.Exec(`UPDATE tickets
-		SET thread_root=?, requester=?, assignee=?, state=?, stage=?, updated_at=?, ended_at=?, last_seq=?
+		SET thread_root=?, requester=?, assignee=?, state=?, stage=?, updated_at=?, ended_at=?, last_seq=?,
+		    run_id=?, parent_ticket_id=?, depth=?, deps_state=?, consecutive_failures=?,
+		    circuit_broken=?, reopen_count=?, workspace_hint=?
 		WHERE id=?`,
 		t.ThreadRoot, t.Requester, t.Assignee, t.State, t.Stage,
-		t.UpdatedAt, t.EndedAt, t.LastSeq, t.ID)
+		t.UpdatedAt, t.EndedAt, t.LastSeq,
+		t.RunID, t.ParentTicketID, t.Depth, t.DepsState, t.ConsecutiveFailures,
+		boolToInt(t.CircuitBroken), t.ReopenCount, t.WorkspaceHint, t.ID)
 	return err
 }
 
@@ -73,6 +96,7 @@ func (s *sqliteStore) GetTicket(id int64) (*Ticket, error) {
 
 const ticketSelect = `SELECT t.id,t.thread_root,t.requester,t.assignee,t.state,t.stage,
 	t.created_at,t.updated_at,t.ended_at,t.last_seq,
+	t.run_id,t.parent_ticket_id,t.depth,t.deps_state,t.consecutive_failures,t.circuit_broken,t.reopen_count,t.workspace_hint,
 	COALESCE(p.last_seen,0),
 	COALESCE(m.sender,''),COALESCE(m.kind,''),COALESCE(substr(m.payload,1,160),'')
 	FROM tickets t
@@ -81,14 +105,18 @@ const ticketSelect = `SELECT t.id,t.thread_root,t.requester,t.assignee,t.state,t
 
 func scanTicket(row rowScanner) (*Ticket, error) {
 	var t Ticket
+	var circuit int
 	if err := row.Scan(&t.ID, &t.ThreadRoot, &t.Requester, &t.Assignee, &t.State, &t.Stage,
-		&t.CreatedAt, &t.UpdatedAt, &t.EndedAt, &t.LastSeq, &t.AssigneeLastSeen,
+		&t.CreatedAt, &t.UpdatedAt, &t.EndedAt, &t.LastSeq,
+		&t.RunID, &t.ParentTicketID, &t.Depth, &t.DepsState, &t.ConsecutiveFailures, &circuit, &t.ReopenCount, &t.WorkspaceHint,
+		&t.AssigneeLastSeen,
 		&t.LastSender, &t.LastKind, &t.LastPreview); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
 		}
 		return nil, err
 	}
+	t.CircuitBroken = circuit != 0
 	return &t, nil
 }
 
@@ -112,6 +140,10 @@ func (s *sqliteStore) ListTickets(f TicketFilter, limit, offset int) ([]*Ticket,
 	if a := strings.TrimSpace(f.Assignee); a != "" {
 		where = append(where, "t.assignee=?")
 		args = append(args, a)
+	}
+	if r := strings.TrimSpace(f.RunID); r != "" {
+		where = append(where, "t.run_id=?")
+		args = append(args, r)
 	}
 	if q := strings.TrimSpace(f.Q); q != "" {
 		like := "%" + likeEscape(q) + "%"
@@ -288,11 +320,13 @@ func (s *sqliteStore) PruneTickets(olderThan int64) (int64, error) {
 // cannot drift.
 func (s *sqliteStore) ticketEffectiveStages(now, onlineSecs int64) (map[string]int, error) {
 	rows, err := s.db.Query(`SELECT t.stage, COALESCE(p.last_seen,0),
-		CASE WHEN a.status='ended' AND a.ended_reason='lease_expired' THEN 1 ELSE 0 END
+		CASE WHEN (a.status='ended' AND a.ended_reason IN ('lease_expired','abandoned'))
+		       OR (a.status!='ended' AND a.lease_paused_at=0 AND a.lease_expires_at>0 AND a.lease_expires_at<=?)
+		     THEN 1 ELSE 0 END
 		FROM tickets t
 		LEFT JOIN peers p ON p.id=t.assignee
 		LEFT JOIN ticket_assignments a ON a.id=(SELECT MAX(id) FROM ticket_assignments WHERE ticket_id=t.id)
-		WHERE t.state='open'`)
+		WHERE t.state='open'`, now)
 	if err != nil {
 		return nil, err
 	}
@@ -374,4 +408,201 @@ func (s *sqliteStore) TicketHasOpenPermission(ticketID, now int64) (bool, error)
 // presence and lease overlays as the console without mutating stored stages.
 func (s *sqliteStore) TicketStageCounts(now, onlineSecs int64) (map[string]int, error) {
 	return s.ticketEffectiveStages(now, onlineSecs)
+}
+
+// SetTicketDepsState atomically moves a ticket's DAG gate and the delivery
+// gate of every message mapped to it. stage is applied only to an open,
+// non-circuit-broken ticket; circuit_broken is the operator's decision and a
+// dependency event must not overwrite it.
+func (s *sqliteStore) SetTicketDepsState(ticketID int64, depsState, messageGate, stage string, now int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE messages SET delivery_gate=?
+		WHERE seq IN (SELECT message_seq FROM message_tickets WHERE ticket_id=?)`,
+		messageGate, ticketID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE tickets SET deps_state=?, stage=?, updated_at=?
+		WHERE id=? AND state='open' AND circuit_broken=0`,
+		depsState, stage, now, ticketID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// bumpFailuresTx increments a ticket's consecutive-failure counter and trips
+// the circuit at maxFailures. It must run inside the caller's transaction.
+func bumpFailuresTx(tx *sql.Tx, ticketID int64, maxFailures int, now int64) (bool, error) {
+	if _, err := tx.Exec(`UPDATE tickets SET consecutive_failures=consecutive_failures+1, updated_at=? WHERE id=?`,
+		now, ticketID); err != nil {
+		return false, err
+	}
+	var n int
+	if err := tx.QueryRow(`SELECT consecutive_failures FROM tickets WHERE id=?`, ticketID).Scan(&n); err != nil {
+		if err == sql.ErrNoRows {
+			return false, nil
+		}
+		return false, err
+	}
+	if maxFailures <= 0 || n < maxFailures {
+		return false, nil
+	}
+	if _, err := tx.Exec(`UPDATE tickets SET circuit_broken=1, stage=?, updated_at=? WHERE id=?`,
+		stages.PersonCircuitBroken, now, ticketID); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`UPDATE ticket_assignments
+		SET status='ended', ended_reason=?, outcome=CASE WHEN outcome='' THEN ? ELSE outcome END, ended_at=?
+		WHERE ticket_id=? AND status!='ended'`,
+		AssignmentReasonCircuit, AssignmentReasonCircuit, now, ticketID); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// RecordTicketFailure records one terminal failure for an assignment exactly
+// once (outcome=” is the idempotency guard: the projector's 30s refresh must
+// not count the same failed status again). It returns tripped=true when the
+// circuit breaker fired.
+func (s *sqliteStore) RecordTicketFailure(ticketID, assignmentID int64, outcome string, maxFailures int, now int64) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE ticket_assignments SET outcome=?
+		WHERE id=? AND ticket_id=? AND outcome=''`, outcome, assignmentID, ticketID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return false, tx.Commit()
+	}
+	tripped, err := bumpFailuresTx(tx, ticketID, maxFailures, now)
+	if err != nil {
+		return false, err
+	}
+	return tripped, tx.Commit()
+}
+
+// ReopenTicket is the operator's explicit reset after a circuit break (or a
+// finished ticket). It clears the failure counter, increments reopen_count,
+// reopens the ticket and starts a new assignment generation.
+func (s *sqliteStore) ReopenTicket(ticketID int64, newAssignee string, leaseSecs, now int64) (*TicketAssignment, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var current string
+	if err := tx.QueryRow(`SELECT assignee FROM tickets WHERE id=?`, ticketID).Scan(&current); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, nil
+		}
+		return nil, err
+	}
+	assignee := strings.TrimSpace(newAssignee)
+	if assignee == "" {
+		assignee = current
+	}
+	if _, err := tx.Exec(`UPDATE tickets
+		SET circuit_broken=0, consecutive_failures=0, reopen_count=reopen_count+1,
+		    state='open', stage=?, deps_state=CASE WHEN deps_state='dep_failed' THEN 'waiting_deps' ELSE deps_state END,
+		    assignee=?, ended_at=0, updated_at=?
+		WHERE id=?`, stages.Queued, assignee, now, ticketID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE messages SET delivery_gate='deps_waiting'
+		WHERE delivery_gate='deps_failed' AND seq IN (SELECT message_seq FROM message_tickets WHERE ticket_id=?)`,
+		ticketID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE ticket_assignments
+		SET status='ended', ended_reason=?, outcome=CASE WHEN outcome='' THEN ? ELSE outcome END, ended_at=?
+		WHERE ticket_id=? AND status!='ended'`,
+		AssignmentReasonReassign, AssignmentReasonReassign, now, ticketID); err != nil {
+		return nil, err
+	}
+	id, err := insertAssignmentTx(tx, AssignmentCommand{
+		TicketID: ticketID, Assignee: assignee, LeaseSecs: leaseSecs, Now: now,
+	}, AssignmentPending)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.GetAssignment(id)
+}
+
+// CancelRunTickets closes every open ticket in a run and fails their pending
+// DAG-gated messages. It returns the affected ticket ids so the caller can
+// wake the console/assignees.
+func (s *sqliteStore) CancelRunTickets(runID string, now int64) ([]int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`SELECT id FROM tickets WHERE run_id=? AND state='open' ORDER BY id`, runID)
+	if err != nil {
+		return nil, err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	for _, id := range ids {
+		if _, err := tx.Exec(`UPDATE tickets SET state='cancelled', stage=?, ended_at=?, updated_at=? WHERE id=?`,
+			stages.Cancelled, now, now, id); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(`UPDATE messages SET delivery_gate='deps_failed'
+			WHERE delivery_gate != '' AND seq IN (SELECT message_seq FROM message_tickets WHERE ticket_id=?)`, id); err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(`UPDATE ticket_assignments
+			SET status='ended', ended_reason=?, outcome=CASE WHEN outcome='' THEN 'cancelled' ELSE outcome END, ended_at=?
+			WHERE ticket_id=? AND status!='ended'`, AssignmentReasonRunCancel, now, id); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+// CountOrchestrationStats feeds the operator health block.
+func (s *sqliteStore) CountOrchestrationStats() (activeRuns, waitingDepsTickets, circuitBrokenTickets int, err error) {
+	if err = s.db.QueryRow(`SELECT COUNT(*) FROM runs WHERE status='active'`).Scan(&activeRuns); err != nil {
+		return
+	}
+	if err = s.db.QueryRow(`SELECT COUNT(*) FROM tickets WHERE state='open' AND deps_state='waiting_deps'`).Scan(&waitingDepsTickets); err != nil {
+		return
+	}
+	err = s.db.QueryRow(`SELECT COUNT(*) FROM tickets WHERE state='open' AND circuit_broken=1`).Scan(&circuitBrokenTickets)
+	return
 }

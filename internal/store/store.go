@@ -137,6 +137,18 @@ type Message struct {
 	Detail    string
 	Decision  string // allow|deny
 	ExpiresAt int64
+	// Orchestration metadata (ADR-0009, Phase 2/3). RunID/ParentTaskID tie a
+	// task to its Run and parent; DependsOnJSON is the normalized dependency
+	// list; AssignmentID/FenceEpoch are the sender's claimed generation;
+	// DeliveryGate is the DAG delivery barrier ("" = deliverable);
+	// WorkspaceHint is advisory executor context, never a path the relay owns.
+	RunID         string
+	ParentTaskID  string
+	DependsOnJSON string
+	AssignmentID  int64
+	FenceEpoch    int64
+	DeliveryGate  string
+	WorkspaceHint string
 }
 
 // ThreadPage is one cursor page of a message thread. Messages are always
@@ -242,6 +254,9 @@ type Store interface {
 	// one transaction: either both exist or neither does. This closes the
 	// half-write window between InsertMessage and CreatePermissionRequest.
 	InsertMessageWithPermission(m *Message, pr *PermissionRequest) (int64, error)
+	// SetMessageDeliveryGate clears or sets the DAG delivery barrier for one
+	// message ("" = deliverable, deps_waiting/deps_failed = hidden).
+	SetMessageDeliveryGate(seq int64, gate string) error
 	GetBySenderID(sender, id string) (*Message, error)
 	GetBySeq(seq int64) (*Message, error)
 	GetByIDAnySender(id string) ([]*Message, error)
@@ -299,6 +314,15 @@ type Store interface {
 	GetAssignment(id int64) (*TicketAssignment, error)
 	LatestAssignment(ticketID int64) (*TicketAssignment, error)
 	ListAssignments(ticketID int64) ([]*TicketAssignment, error)
+	// Assignment generation state machine (ADR-0009 §2/§3).
+	ClaimTicket(ticketID int64, peerID string, leaseSecs, now int64) (*TicketAssignment, error)
+	RenewAssignment(ticketID int64, peerID string, assignmentID, fenceEpoch, leaseSecs, now int64) (*TicketAssignment, error)
+	AbandonAssignment(ticketID int64, maxFailures int, now int64) (bool, error)
+	PauseAssignmentLease(ticketID, now int64) error
+	ResumeAssignmentLease(ticketID, now int64) error
+	ExpireAssignmentLeasesWithTickets(now int64, maxFailures int) ([]int64, error)
+	WasPriorAssignee(ticketID int64, peerID string) (bool, error)
+	ClearAssignmentOutcome(ticketID, assignmentID int64) error
 	// ListAssignmentsByTickets batch-loads assignment history for many tickets
 	// (one query per 400 ids) so the console projection has no N+1.
 	ListAssignmentsByTickets(ticketIDs []int64) (map[int64][]*TicketAssignment, error)
@@ -307,6 +331,11 @@ type Store interface {
 	EndAssignments(ticketID int64, reason string, now int64) error
 	ExpireAssignmentLeases(now int64) (int64, error)
 	ReassignTicket(cmd AssignmentCommand) (*TicketAssignment, error)
+	RecordTicketFailure(ticketID, assignmentID int64, outcome string, maxFailures int, now int64) (tripped bool, err error)
+	ReopenTicket(ticketID int64, newAssignee string, leaseSecs, now int64) (*TicketAssignment, error)
+	SetTicketDepsState(ticketID int64, depsState, messageGate, stage string, now int64) error
+	CancelRunTickets(runID string, now int64) ([]int64, error)
+	CountOrchestrationStats() (activeRuns, waitingDepsTickets, circuitBrokenTickets int, err error)
 	SubscribeTicket(ticketID int64, threadRoot, mode string, now int64) error
 	TicketSubscriptions(ticketID int64) ([]*TicketSubscription, error)
 	// ListSubscriptionsByTickets batch-loads subscriptions for many tickets.
@@ -315,6 +344,20 @@ type Store interface {
 	// tickets that follow rootID. Used for precise SSE wake-ups.
 	SubscribedAssigneesByThread(rootID string) ([]string, error)
 	PeerInThread(rootID, peerID string) (bool, error)
+	// Runs and the task DAG (ADR-0009 §1).
+	CreateRun(r *Run) error
+	GetRun(id string) (*Run, error)
+	ListRuns(status, participant string, limit, offset int) ([]*Run, error)
+	UpdateRunStatus(id, status string, now, endedAt int64) error
+	CountRunTickets(runID string) (int, error)
+	CountRunEdges(runID string) (int, error)
+	AddTicketDeps(ticketID int64, deps []TicketDep) error
+	TicketDeps(ticketID int64) ([]*TicketDep, error)
+	ListTicketDepsByTickets(ticketIDs []int64) (map[int64][]*TicketDep, error)
+	ListRunDeps(runID string) ([]*TicketDep, error)
+	DownstreamTicketIDs(upstreamID int64) ([]int64, error)
+	WaitingDepTicketIDs() ([]int64, error)
+	HasDependencyCycle(ticketID, dependsOnID int64) (bool, error)
 	UpsertPolicyVersion(version, rules string, now int64) error
 	GetPolicyVersion(version string) (*PolicyVersion, error)
 	CreateMandate(m *Mandate) error
@@ -1188,9 +1231,10 @@ type sqlExecer interface {
 }
 
 func insertMessageRow(e sqlExecer, m *Message) (sql.Result, error) {
-	return e.Exec(`INSERT INTO messages(id,sender,recipient,kind,in_reply_to,root_id,requires_approval,approval_state,payload,created_at,status,op,target,detail,decision,expires_at,scope)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, m.ID, m.Sender, m.Recipient, m.Kind, m.InReplyTo, m.RootID, boolToInt(m.RequiresApproval), m.ApprovalState, m.Payload, m.CreatedAt,
-		m.Status, m.Op, m.Target, m.Detail, m.Decision, m.ExpiresAt, ScopeKey(m))
+	return e.Exec(`INSERT INTO messages(id,sender,recipient,kind,in_reply_to,root_id,requires_approval,approval_state,payload,created_at,status,op,target,detail,decision,expires_at,scope,run_id,parent_task_id,depends_on_json,assignment_id,fence_epoch,delivery_gate,workspace_hint)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, m.ID, m.Sender, m.Recipient, m.Kind, m.InReplyTo, m.RootID, boolToInt(m.RequiresApproval), m.ApprovalState, m.Payload, m.CreatedAt,
+		m.Status, m.Op, m.Target, m.Detail, m.Decision, m.ExpiresAt, ScopeKey(m),
+		m.RunID, m.ParentTaskID, m.DependsOnJSON, m.AssignmentID, m.FenceEpoch, m.DeliveryGate, m.WorkspaceHint)
 }
 
 func insertPermissionRequestRow(e sqlExecer, pr *PermissionRequest) error {
@@ -1204,7 +1248,8 @@ func scanMessage(rows *sql.Rows) (*Message, error) {
 	var m Message
 	var req int
 	err := rows.Scan(&m.Seq, &m.ID, &m.Sender, &m.Recipient, &m.Kind, &m.InReplyTo, &m.RootID, &req, &m.ApprovalState, &m.Payload, &m.CreatedAt,
-		&m.Status, &m.Op, &m.Target, &m.Detail, &m.Decision, &m.ExpiresAt)
+		&m.Status, &m.Op, &m.Target, &m.Detail, &m.Decision, &m.ExpiresAt,
+		&m.RunID, &m.ParentTaskID, &m.DependsOnJSON, &m.AssignmentID, &m.FenceEpoch, &m.DeliveryGate, &m.WorkspaceHint)
 	if err != nil {
 		return nil, err
 	}
@@ -1216,10 +1261,11 @@ func (s *sqliteStore) GetBySenderID(sender, id string) (*Message, error) {
 	var m Message
 	var req int
 	err := s.db.QueryRow(`SELECT seq,id,sender,recipient,kind,in_reply_to,root_id,requires_approval,approval_state,payload,created_at,
-		status,op,target,detail,decision,expires_at
+		status,op,target,detail,decision,expires_at,run_id,parent_task_id,depends_on_json,assignment_id,fence_epoch,delivery_gate,workspace_hint
 		FROM messages WHERE sender=? AND id=?`, sender, id).
 		Scan(&m.Seq, &m.ID, &m.Sender, &m.Recipient, &m.Kind, &m.InReplyTo, &m.RootID, &req, &m.ApprovalState, &m.Payload, &m.CreatedAt,
-			&m.Status, &m.Op, &m.Target, &m.Detail, &m.Decision, &m.ExpiresAt)
+			&m.Status, &m.Op, &m.Target, &m.Detail, &m.Decision, &m.ExpiresAt,
+			&m.RunID, &m.ParentTaskID, &m.DependsOnJSON, &m.AssignmentID, &m.FenceEpoch, &m.DeliveryGate, &m.WorkspaceHint)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -1234,10 +1280,11 @@ func (s *sqliteStore) GetBySeq(seq int64) (*Message, error) {
 	var m Message
 	var req int
 	err := s.db.QueryRow(`SELECT seq,id,sender,recipient,kind,in_reply_to,root_id,requires_approval,approval_state,payload,created_at,
-		status,op,target,detail,decision,expires_at
+		status,op,target,detail,decision,expires_at,run_id,parent_task_id,depends_on_json,assignment_id,fence_epoch,delivery_gate,workspace_hint
 		FROM messages WHERE seq=?`, seq).
 		Scan(&m.Seq, &m.ID, &m.Sender, &m.Recipient, &m.Kind, &m.InReplyTo, &m.RootID, &req, &m.ApprovalState, &m.Payload, &m.CreatedAt,
-			&m.Status, &m.Op, &m.Target, &m.Detail, &m.Decision, &m.ExpiresAt)
+			&m.Status, &m.Op, &m.Target, &m.Detail, &m.Decision, &m.ExpiresAt,
+			&m.RunID, &m.ParentTaskID, &m.DependsOnJSON, &m.AssignmentID, &m.FenceEpoch, &m.DeliveryGate, &m.WorkspaceHint)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -1250,7 +1297,7 @@ func (s *sqliteStore) GetBySeq(seq int64) (*Message, error) {
 
 func (s *sqliteStore) GetByIDAnySender(id string) ([]*Message, error) {
 	rows, err := s.db.Query(`SELECT seq,id,sender,recipient,kind,in_reply_to,root_id,requires_approval,approval_state,payload,created_at,
-		status,op,target,detail,decision,expires_at
+		status,op,target,detail,decision,expires_at,run_id,parent_task_id,depends_on_json,assignment_id,fence_epoch,delivery_gate,workspace_hint
 		FROM messages WHERE id=? ORDER BY seq`, id)
 	if err != nil {
 		return nil, err
@@ -1302,7 +1349,8 @@ var visibilityExpr = visibilityExprFor("m")
 // visibleSelect is the column list every message read shares.
 const visibleSelect = `SELECT m.seq,m.id,m.sender,m.recipient,m.kind,m.in_reply_to,m.root_id,
 		m.requires_approval,m.approval_state,m.payload,m.created_at,
-		m.status,m.op,m.target,m.detail,m.decision,m.expires_at
+		m.status,m.op,m.target,m.detail,m.decision,m.expires_at,
+		m.run_id,m.parent_task_id,m.depends_on_json,m.assignment_id,m.fence_epoch,m.delivery_gate,m.workspace_hint
 		FROM messages m`
 
 // VisibleTo implements the per-identity delivery view (DESIGN §4.4):
@@ -1314,6 +1362,7 @@ func (s *sqliteStore) VisibleTo(peerID string, since int64, limit int) ([]*Messa
 	}
 	rows, err := s.db.Query(visibleSelect+`
 		WHERE m.seq > ?
+		  AND m.delivery_gate = ''
 		  AND m.approval_state NOT IN ('pending','rejected')
 		  AND NOT EXISTS (SELECT 1 FROM acks a WHERE a.message_seq = m.seq AND a.peer_id = ?)
 		  AND `+visibilityExpr+`
@@ -1343,6 +1392,7 @@ func (s *sqliteStore) MessageVisibleTo(seq int64, peerID string) (bool, error) {
 	var n int
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM messages m
 		WHERE m.seq = ?
+		  AND m.delivery_gate = ''
 		  AND m.approval_state NOT IN ('pending','rejected')
 		  AND `+visibilityExpr, seq,
 		peerID, peerID, peerID, peerID, peerID, peerID, peerID, peerID).Scan(&n)
@@ -1399,6 +1449,7 @@ func (s *sqliteStore) AdvanceReadWatermark(scope, peerID string, ts int64) (int6
 	var head sql.NullInt64
 	err := s.db.QueryRow(`SELECT MIN(m.seq) FROM messages m
 		WHERE m.scope = ?
+		  AND m.delivery_gate = ''
 		  AND m.approval_state != 'rejected'
 		  AND NOT EXISTS (SELECT 1 FROM acks a WHERE a.message_seq = m.seq AND a.peer_id = ?)
 		  AND `+visibilityExpr,
@@ -1420,6 +1471,7 @@ func (s *sqliteStore) AdvanceReadWatermark(scope, peerID string, ts int64) (int6
 	if head.Valid {
 		err = s.db.QueryRow(`SELECT COALESCE(MAX(m.seq),0) FROM messages m
 			WHERE m.scope = ? AND m.seq < ?
+			  AND m.delivery_gate = ''
 			  AND m.approval_state != 'rejected'
 			  AND `+visibilityExpr,
 			scope, head.Int64,
@@ -1428,6 +1480,7 @@ func (s *sqliteStore) AdvanceReadWatermark(scope, peerID string, ts int64) (int6
 	} else {
 		err = s.db.QueryRow(`SELECT COALESCE(MAX(m.seq),0) FROM messages m
 			WHERE m.scope = ?
+			  AND m.delivery_gate = ''
 			  AND m.approval_state != 'rejected'
 			  AND `+visibilityExpr,
 			scope,
@@ -1458,13 +1511,15 @@ func (s *sqliteStore) AdvanceReadWatermark(scope, peerID string, ts int64) (int6
 // messages in the same scope wait until the human resolves it.
 var scopeHeadSelect = `SELECT seq,id,sender,recipient,kind,in_reply_to,root_id,
 	requires_approval,approval_state,payload,created_at,
-	status,op,target,detail,decision,expires_at FROM (
+	status,op,target,detail,decision,expires_at,run_id,parent_task_id,depends_on_json,assignment_id,fence_epoch,delivery_gate,workspace_hint FROM (
 	SELECT m.seq,m.id,m.sender,m.recipient,m.kind,m.in_reply_to,m.root_id,
 	 m.requires_approval,m.approval_state,m.payload,m.created_at,
 	 m.status,m.op,m.target,m.detail,m.decision,m.expires_at,
+	 m.run_id,m.parent_task_id,m.depends_on_json,m.assignment_id,m.fence_epoch,m.delivery_gate,m.workspace_hint,
 	 ROW_NUMBER() OVER (PARTITION BY m.scope ORDER BY m.seq) rn
 	FROM messages m
 	WHERE m.scope != '' AND m.scope != '-'
+	  AND m.delivery_gate = ''
 	  AND m.approval_state NOT IN ('pending','rejected')
 	  AND m.seq > COALESCE((SELECT w.seq FROM peer_read_watermarks w
 	       WHERE w.scope = m.scope AND w.peer_id = ?), 0)
@@ -1473,6 +1528,7 @@ var scopeHeadSelect = `SELECT seq,id,sender,recipient,kind,in_reply_to,root_id,
 	  AND NOT EXISTS (
 	    SELECT 1 FROM messages p
 	    WHERE p.scope = m.scope AND p.seq < m.seq
+	      AND p.delivery_gate = ''
 	      AND p.approval_state = 'pending'
 	      AND ` + visibilityExprFor("p") + `
 	  )
@@ -1654,7 +1710,7 @@ func (s *sqliteStore) ThreadMessages(rootID string, limit int) ([]*Message, erro
 		limit = 10000
 	}
 	rows, err := s.db.Query(`SELECT seq,id,sender,recipient,kind,in_reply_to,root_id,requires_approval,approval_state,payload,created_at,
-		status,op,target,detail,decision,expires_at
+		status,op,target,detail,decision,expires_at,run_id,parent_task_id,depends_on_json,assignment_id,fence_epoch,delivery_gate,workspace_hint
 		FROM messages WHERE root_id=? ORDER BY seq ASC LIMIT ?`, rootID, limit)
 	if err != nil {
 		return nil, err
@@ -1674,7 +1730,7 @@ func (s *sqliteStore) ThreadMessages(rootID string, limit int) ([]*Message, erro
 // LastNInThread returns the newest n messages of one thread, oldest-first.
 func (s *sqliteStore) LastNInThread(rootID string, n int) ([]*Message, error) {
 	rows, err := s.db.Query(`SELECT seq,id,sender,recipient,kind,in_reply_to,root_id,requires_approval,approval_state,payload,created_at,
-		status,op,target,detail,decision,expires_at
+		status,op,target,detail,decision,expires_at,run_id,parent_task_id,depends_on_json,assignment_id,fence_epoch,delivery_gate,workspace_hint
 		FROM messages WHERE root_id=? ORDER BY seq DESC LIMIT ?`, rootID, n)
 	if err != nil {
 		return nil, err
@@ -1712,7 +1768,7 @@ func (s *sqliteStore) ThreadPage(rootID string, beforeSeq, afterSeq int64, limit
 	}
 	// Fetch one extra row to answer HasMore without a second query.
 	const cols = `SELECT seq,id,sender,recipient,kind,in_reply_to,root_id,requires_approval,approval_state,payload,created_at,
-		status,op,target,detail,decision,expires_at
+		status,op,target,detail,decision,expires_at,run_id,parent_task_id,depends_on_json,assignment_id,fence_epoch,delivery_gate,workspace_hint
 		FROM messages WHERE root_id=?`
 	var (
 		rows       *sql.Rows
@@ -1788,6 +1844,7 @@ func (s *sqliteStore) LastNVisibleInThreadFiltered(rootID, peerID string, n int,
 	}
 	rows, err := s.db.Query(visibleSelect+`
 		WHERE m.root_id = ?`+statusFilter+`
+		  AND m.delivery_gate = ''
 		  AND m.approval_state NOT IN ('pending','rejected')
 		  AND (m.sender = ? OR `+visibilityExpr+`)
 		ORDER BY m.seq DESC LIMIT ?`,
@@ -1827,7 +1884,7 @@ func (s *sqliteStore) PeerDMPage(peerID string, beforeSeq, afterSeq int64, limit
 		where += ` AND kind != 'status'`
 	}
 	cols := `SELECT seq,id,sender,recipient,kind,in_reply_to,root_id,requires_approval,approval_state,payload,created_at,
-		status,op,target,detail,decision,expires_at
+		status,op,target,detail,decision,expires_at,run_id,parent_task_id,depends_on_json,assignment_id,fence_epoch,delivery_gate,workspace_hint
 		FROM messages WHERE ` + where
 	var (
 		rows       *sql.Rows
@@ -1922,6 +1979,7 @@ func (s *sqliteStore) ListStalledDirectTasks(olderThan, newerThan int64, limit i
 	}
 	rows, err := s.db.Query(visibleSelect+`
 		WHERE m.kind = 'task'
+		  AND m.delivery_gate = ''
 		  AND m.recipient NOT IN ('*', 'operator', 'system', '')
 		  AND m.recipient NOT LIKE 'grp\_%' ESCAPE '\'
 		  AND m.approval_state NOT IN ('pending', 'rejected')
@@ -2003,7 +2061,7 @@ func (s *sqliteStore) SearchMessages(query string, limit int) ([]*Message, error
 	}
 	esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(query)
 	rows, err := s.db.Query(`SELECT seq,id,sender,recipient,kind,in_reply_to,root_id,requires_approval,approval_state,payload,created_at,
-		status,op,target,detail,decision,expires_at
+		status,op,target,detail,decision,expires_at,run_id,parent_task_id,depends_on_json,assignment_id,fence_epoch,delivery_gate,workspace_hint
 		FROM messages WHERE payload LIKE ? ESCAPE '\' ORDER BY seq DESC LIMIT ?`, "%"+esc+"%", limit)
 	if err != nil {
 		return nil, err
@@ -2108,10 +2166,11 @@ func (s *sqliteStore) DecidePermission(msg *Message, requestID, decision string,
 		return false, err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`INSERT INTO messages(id,sender,recipient,kind,in_reply_to,root_id,requires_approval,approval_state,payload,created_at,status,op,target,detail,decision,expires_at,scope)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, msg.ID, msg.Sender, msg.Recipient, msg.Kind, msg.InReplyTo, msg.RootID,
+	if _, err := tx.Exec(`INSERT INTO messages(id,sender,recipient,kind,in_reply_to,root_id,requires_approval,approval_state,payload,created_at,status,op,target,detail,decision,expires_at,scope,run_id,parent_task_id,depends_on_json,assignment_id,fence_epoch,delivery_gate,workspace_hint)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, msg.ID, msg.Sender, msg.Recipient, msg.Kind, msg.InReplyTo, msg.RootID,
 		boolToInt(msg.RequiresApproval), msg.ApprovalState, msg.Payload, msg.CreatedAt,
-		msg.Status, msg.Op, msg.Target, msg.Detail, msg.Decision, msg.ExpiresAt, ScopeKey(msg)); err != nil {
+		msg.Status, msg.Op, msg.Target, msg.Detail, msg.Decision, msg.ExpiresAt, ScopeKey(msg),
+		msg.RunID, msg.ParentTaskID, msg.DependsOnJSON, msg.AssignmentID, msg.FenceEpoch, msg.DeliveryGate, msg.WorkspaceHint); err != nil {
 		return false, err
 	}
 	newStatus := "allowed"
@@ -2329,3 +2388,11 @@ func (s *sqliteStore) Vacuum() error {
 }
 
 func (s *sqliteStore) Close() error { return s.db.Close() }
+
+// SetMessageDeliveryGate flips one message's DAG delivery barrier. It is a
+// single-row update used by the projector's per-message paths; the atomic
+// ticket-level variant is SetTicketDepsState.
+func (s *sqliteStore) SetMessageDeliveryGate(seq int64, gate string) error {
+	_, err := s.db.Exec(`UPDATE messages SET delivery_gate=? WHERE seq=?`, gate, seq)
+	return err
+}

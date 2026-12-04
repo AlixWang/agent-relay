@@ -157,6 +157,21 @@ func (s *Server) notifyMessageTargets(to, rootID, sender string) {
 	}
 }
 
+// NotifyTaskUnblocked is the work service's post-commit DAG hook: wake the
+// assignee's stream, publish a console event, and optionally warm-wake Muse.
+// It is exported so cmd/agent-relay can wire it without the work package
+// importing the gateway (which would be an import cycle).
+func (s *Server) NotifyTaskUnblocked(ticketID int64, assignee, threadRoot string) {
+	s.notifyPeers(assignee)
+	s.notifyAdminEvent("ticket.updated", map[string]any{
+		"id": ticketID, "assignee": assignee, "thread": threadRoot, "deps_state": "ready",
+	})
+	if s.muse != nil && assignee != "" && assignee != "*" && assignee != "@pool" &&
+		assignee != auth.OperatorID && assignee != auth.SystemID && !strings.HasPrefix(assignee, "grp_") {
+		s.muse.MaybeWakeForTask(assignee)
+	}
+}
+
 // notifyWork pokes the ticket projector so a new message becomes a work item
 // in milliseconds instead of waiting for its 2s fallback tick.
 func (s *Server) notifyWork() {
@@ -219,6 +234,16 @@ func (s *Server) Handler(web http.Handler) http.Handler {
 	mux.HandleFunc("GET /tickets", s.handleMyTickets)
 	mux.HandleFunc("GET /tickets/{id}", s.handleMyTicket)
 	mux.HandleFunc("POST /tickets/{id}/subscriptions", s.handleMyTicketSubscription)
+	// Orchestration commands (ADR-0009): claim/renew/abandon a generation and
+	// add DAG edges. All are additive to the legacy ticket read routes.
+	mux.HandleFunc("POST /tickets/{id}/claim", s.handleMyTicketClaim)
+	mux.HandleFunc("POST /tickets/{id}/renew", s.handleMyTicketRenew)
+	mux.HandleFunc("POST /tickets/{id}/abandon", s.handleMyTicketAbandon)
+	mux.HandleFunc("POST /tickets/{id}/deps", s.handleMyTicketDeps)
+	mux.HandleFunc("POST /runs", s.handleCreateRun)
+	mux.HandleFunc("GET /runs", s.handleListRuns)
+	mux.HandleFunc("GET /runs/{id}", s.handleGetRun)
+	mux.HandleFunc("POST /runs/{id}/cancel", s.handleCancelRun)
 	mux.HandleFunc("POST /verify/smoke", s.handleSmoke)
 	// Prompt distribution (§8.6): peers pull worker-instruction updates
 	// here when heartbeat signals prompt_update. Authed, per-identity.
@@ -267,6 +292,13 @@ func (s *Server) Handler(web http.Handler) http.Handler {
 	mux.HandleFunc("GET /admin/tickets", s.requireAdmin(s.handleAdminTickets))
 	mux.HandleFunc("GET /admin/attention", s.requireAdmin(s.handleAdminAttention))
 	mux.HandleFunc("POST /admin/tickets/{id}/reassign", s.requireAdmin(s.handleAdminReassign))
+	mux.HandleFunc("POST /admin/tickets/{id}/abandon", s.requireAdmin(s.handleAdminTicketAbandon))
+	mux.HandleFunc("POST /admin/tickets/{id}/reopen", s.requireAdmin(s.handleAdminTicketReopen))
+	mux.HandleFunc("POST /admin/tickets/{id}/deps", s.requireAdmin(s.handleAdminTicketDeps))
+	mux.HandleFunc("POST /admin/runs", s.requireAdmin(s.handleAdminCreateRun))
+	mux.HandleFunc("GET /admin/runs", s.requireAdmin(s.handleAdminListRuns))
+	mux.HandleFunc("GET /admin/runs/{id}", s.requireAdmin(s.handleAdminGetRun))
+	mux.HandleFunc("POST /admin/runs/{id}/cancel", s.requireAdmin(s.handleAdminCancelRun))
 
 	// Muse account authorization + keepalive (§4.9). Optional: all handlers
 	// answer 503 when no service is wired, so the routes stay discoverable.
@@ -646,11 +678,12 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().Unix()
-	seq, held, rootID, err := s.queue.Send(&req, now)
+	res, err := s.queue.SendWithMeta(&req, now)
 	if err != nil {
 		s.sendRejection(w, err)
 		return
 	}
+	seq, held, rootID := res.Seq, res.Held, res.RootID
 	if held {
 		writeJSON(w, 202, map[string]any{"ok": true, "held": true, "seq": seq, "id": req.ID, "thread": rootID})
 		return
@@ -658,14 +691,16 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	// A newly visible message wakes only its targets (ADR-0008). Held (202)
 	// messages are invisible until admin approve wakes them. The projector is
 	// poked immediately so the work item appears without waiting for its tick.
-	s.notifyMessageTargets(req.To, rootID, req.From)
+	if res.DeliveryGate != "deps_waiting" {
+		s.notifyMessageTargets(req.To, rootID, req.From)
+	}
 	s.notifyWork()
 	s.notifyAdminEvent("message.created", map[string]any{
 		"seq": seq, "id": req.ID, "from": req.From, "to": req.To,
 		"kind": req.Kind, "thread": rootID,
 	})
-	if req.Kind == "" || req.Kind == "task" {
-		if s.muse != nil && req.To != "*" && req.To != auth.OperatorID && req.To != auth.SystemID && !strings.HasPrefix(req.To, "grp_") {
+	if res.DeliveryGate != "deps_waiting" && (req.Kind == "" || req.Kind == "task") {
+		if s.muse != nil && req.To != "*" && req.To != "@pool" && req.To != auth.OperatorID && req.To != auth.SystemID && !strings.HasPrefix(req.To, "grp_") {
 			s.muse.MaybeWakeForTask(req.To)
 		}
 	}
@@ -673,7 +708,11 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	if done, _ := s.verify.CheckCompletion(peer.ID, now); done {
 		log.Printf("peer verified: %s", peer.ID)
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "seq": seq, "id": req.ID})
+	out := map[string]any{"ok": true, "seq": seq, "id": req.ID}
+	if res.DeliveryGate != "" {
+		out["delivery_gate"] = res.DeliveryGate
+	}
+	writeJSON(w, 200, out)
 }
 
 func (s *Server) sendRejection(w http.ResponseWriter, err error) {
@@ -684,13 +723,13 @@ func (s *Server) sendRejection(w http.ResponseWriter, err error) {
 				retry = 1
 			}
 			w.Header().Set("Retry-After", strconv.Itoa(retry))
-			writeJSON(w, 429, map[string]any{"ok": false, "error": rej.Error()})
+			writeJSON(w, 429, map[string]any{"ok": false, "code": rej.Code, "error": rej.Error()})
 			return
 		}
 		// Direction/approver violations are identity misuse: 403 like the
 		// from/for/by binding checks, not a 409 content refusal.
 		if rej.Code == "permission_not_authorized" {
-			writeJSON(w, 403, map[string]any{"ok": false, "error": rej.Error()})
+			writeJSON(w, 403, map[string]any{"ok": false, "code": rej.Code, "error": rej.Error()})
 			return
 		}
 		code := 400
@@ -699,10 +738,13 @@ func (s *Server) sendRejection(w http.ResponseWriter, err error) {
 			"permission_already_decided", "permission_expired",
 			"bad_permission_ref", "permission_rate_limited", "progress_throttled",
 			"status_throttled", "status_already_terminal",
-			"ambiguous_recipient":
+			"ambiguous_recipient",
+			"assignment_fenced", "circuit_broken", "delegation_depth_exceeded",
+			"cyclic_dependency", "dependency_failed", "run_not_active",
+			"dag_limit_exceeded", "waiting_deps", "not_claimable":
 			code = 409
 		}
-		writeJSON(w, code, map[string]any{"ok": false, "error": rej.Error()})
+		writeJSON(w, code, map[string]any{"ok": false, "code": rej.Code, "error": rej.Error()})
 		return
 	}
 	msg := err.Error()
@@ -717,7 +759,16 @@ func (s *Server) sendRejection(w http.ResponseWriter, err error) {
 		strings.HasPrefix(msg, "progress_throttled"),
 		strings.HasPrefix(msg, "status_throttled"),
 		strings.HasPrefix(msg, "status_already_terminal"),
-		strings.HasPrefix(msg, "ambiguous_recipient"):
+		strings.HasPrefix(msg, "ambiguous_recipient"),
+		strings.HasPrefix(msg, "assignment_fenced"),
+		strings.HasPrefix(msg, "circuit_broken"),
+		strings.HasPrefix(msg, "delegation_depth_exceeded"),
+		strings.HasPrefix(msg, "cyclic_dependency"),
+		strings.HasPrefix(msg, "dependency_failed"),
+		strings.HasPrefix(msg, "run_not_active"),
+		strings.HasPrefix(msg, "dag_limit_exceeded"),
+		strings.HasPrefix(msg, "waiting_deps"),
+		strings.HasPrefix(msg, "not_claimable"):
 		writeJSON(w, 409, map[string]any{"ok": false, "error": msg})
 	case strings.HasPrefix(msg, "rate_limited"):
 		w.Header().Set("Retry-After", "10")
@@ -1905,7 +1956,7 @@ func (s *Server) handleAdminApprove(w http.ResponseWriter, r *http.Request) {
 	// An approved message becomes visible: wake only its targets. Rejected
 	// messages stay invisible; only the projector/console need to know.
 	if req.Approve {
-		if m, err := s.st.GetBySeq(req.Seq); err == nil && m != nil {
+		if m, err := s.st.GetBySeq(req.Seq); err == nil && m != nil && m.DeliveryGate == "" {
 			s.notifyMessageTargets(m.Recipient, m.RootID, m.Sender)
 		}
 	}

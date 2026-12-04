@@ -102,7 +102,7 @@ func (s *Server) operatorSend(send *queue.SendRequest) (int64, bool, string, err
 			"kind": send.Kind, "thread": rootID, "console": true,
 		})
 		if send.Kind == "" || send.Kind == "task" {
-			if s.muse != nil && send.To != "*" && send.To != auth.OperatorID && send.To != auth.SystemID && !strings.HasPrefix(send.To, "grp_") {
+			if s.muse != nil && send.To != "*" && send.To != "@pool" && send.To != auth.OperatorID && send.To != auth.SystemID && !strings.HasPrefix(send.To, "grp_") {
 				s.muse.MaybeWakeForTask(send.To)
 			}
 		}

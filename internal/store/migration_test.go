@@ -68,4 +68,36 @@ func TestOpenMigratesPreScopeDatabase(t *testing.T) {
 			t.Errorf("%s scope = %q, want %q", id, got, want)
 		}
 	}
+	// Phase 2/3 hot-upgrade surface: the new message/ticket/assignment
+	// columns and the runs/ticket_deps tables must exist after Open.
+	if _, err := s.db.Exec(`SELECT run_id,parent_task_id,depends_on_json,assignment_id,fence_epoch,delivery_gate,workspace_hint FROM messages LIMIT 1`); err != nil {
+		t.Fatalf("messages phase2/3 columns: %v", err)
+	}
+	if _, err := s.db.Exec(`SELECT run_id,parent_ticket_id,depth,deps_state,consecutive_failures,circuit_broken,reopen_count,workspace_hint FROM tickets LIMIT 1`); err != nil {
+		t.Fatalf("tickets phase2/3 columns: %v", err)
+	}
+	if _, err := s.db.Exec(`SELECT attempt_no,fence_epoch,outcome,lease_paused_at,last_heartbeat_at,start_seq FROM ticket_assignments LIMIT 1`); err != nil {
+		t.Fatalf("ticket_assignments phase2/3 columns: %v", err)
+	}
+	if _, err := s.db.Exec(`SELECT COUNT(*) FROM runs`); err != nil {
+		t.Fatalf("runs table: %v", err)
+	}
+	if _, err := s.db.Exec(`SELECT COUNT(*) FROM ticket_deps`); err != nil {
+		t.Fatalf("ticket_deps table: %v", err)
+	}
+	// Old rows get the documented defaults, not NULL.
+	var gate, depsState string
+	var attempt int
+	if err := s.db.QueryRow(`SELECT delivery_gate FROM messages WHERE id='old-dm'`).Scan(&gate); err != nil {
+		t.Fatal(err)
+	}
+	if gate != "" {
+		t.Fatalf("old message delivery_gate = %q", gate)
+	}
+	if err := s.db.QueryRow(`SELECT deps_state FROM tickets LIMIT 1`).Scan(&depsState); err != nil && err != sql.ErrNoRows {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow(`SELECT attempt_no FROM ticket_assignments LIMIT 1`).Scan(&attempt); err != nil && err != sql.ErrNoRows {
+		t.Fatal(err)
+	}
 }

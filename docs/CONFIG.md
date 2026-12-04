@@ -45,6 +45,10 @@
 | `stream_write_timeout_secs` | int | `10` | SSE 单帧写超时秒（0=关闭；上限 120）。超时计入 `/admin/health` 的 `stream.write_timeouts_total` 并断开连接，不删消息（ADR-0008） |
 | `max_pre_auth_per_ip` | int | `16` | 每源 IP 同时进行中的预认证请求上限（`/register`、`/admin/login`、Bearer 鉴权）；超限 `429` + `Retry-After: 5`，0=关闭（ADR-0008） |
 | `max_pre_auth_fails_per_min` | int | `30` | 每源 IP 滚动 60s 内允许的认证失败次数；只统计无效 token/错误密码/失败注册，合法请求不计数；超限 `429`，0=关闭（ADR-0008） |
+| `max_delegation_depth` | int | `4` | 嵌套委托深度上限（1-32）；与 `runs.max_depth` 取较小正值，超限 `409 delegation_depth_exceeded`（ADR-0009 Phase 3） |
+| `max_dispatch_failures` | int | `3` | 连续派工失败熔断阈值（1-20）；达到后 `circuit_broken=1`、`person/circuit_broken`，需人工 `/admin/tickets/{id}/reopen`（Phase 3） |
+| `max_dag_nodes` | int | `100` | 单个 Run 的 Ticket 节点上限（1-1000），超限 `409 dag_limit_exceeded`（Phase 2） |
+| `max_dag_edges` | int | `200` | 单个 Run 的 DAG 边上限（1-5000），超限 `409 dag_limit_exceeded`（Phase 2） |
 | `profile_refresh_days` | int | `7` | 简介超期天数：heartbeat 带 `profile_refresh=true` 提醒更新（0=不提醒，§8.7） |
 | `max_room_members` | int | `16` | 单个群聊的成员上限（2-64，§6.8） |
 | `room_fuse_max_messages` | int | `60` | 群聊和 operator 私聊（`op/<peer>`）在窗口内最多消息数，超限 `409 loop_fuse_tripped`；窗口过去即可再发，不会被整线程熔断锁死 |

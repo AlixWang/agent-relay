@@ -9,8 +9,9 @@ import assert from 'node:assert/strict';
 import { stageMeta, workFilterParams, STAGE_META } from './js/work.js';
 
 const expected = [
-  'person/approval', 'person/answer', 'person/review', 'person/blocked', 'person/failed', 'person/offline',
-  'working', 'idle', 'queued', 'done', 'cancelled',
+  'person/approval', 'person/answer', 'person/review', 'person/blocked', 'person/dep_failed',
+  'person/circuit_broken', 'person/failed', 'person/offline',
+  'working', 'idle', 'queued', 'waiting_deps', 'done', 'cancelled',
 ];
 for (const stage of expected) {
   assert.ok(STAGE_META[stage], `missing stage ${stage}`);

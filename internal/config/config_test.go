@@ -310,3 +310,43 @@ func TestMuseDirectChatConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestOrchestrationBounds(t *testing.T) {
+	cfg := Default()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("defaults must validate: %v", err)
+	}
+	if cfg.MaxDelegationDepth != 4 || cfg.MaxDispatchFailures != 3 ||
+		cfg.MaxDAGNodes != 100 || cfg.MaxDAGEdges != 200 {
+		t.Fatalf("orchestration defaults: %+v", cfg)
+	}
+	for name, mutate := range map[string]func(*Config){
+		"delegation_zero": func(c *Config) { c.MaxDelegationDepth = 0 },
+		"delegation_high": func(c *Config) { c.MaxDelegationDepth = 33 },
+		"failures_zero":   func(c *Config) { c.MaxDispatchFailures = 0 },
+		"failures_high":   func(c *Config) { c.MaxDispatchFailures = 21 },
+		"nodes_zero":      func(c *Config) { c.MaxDAGNodes = 0 },
+		"nodes_high":      func(c *Config) { c.MaxDAGNodes = 1001 },
+		"edges_zero":      func(c *Config) { c.MaxDAGEdges = 0 },
+		"edges_high":      func(c *Config) { c.MaxDAGEdges = 5001 },
+	} {
+		c := Default()
+		mutate(c)
+		if err := c.Validate(); err == nil {
+			t.Fatalf("%s should fail validation", name)
+		}
+	}
+	dir := t.TempDir()
+	path := dir + "/orch.toml"
+	if err := os.WriteFile(path, []byte("max_delegation_depth = 6\nmax_dispatch_failures = 5\nmax_dag_nodes = 10\nmax_dag_edges = 20\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.MaxDelegationDepth != 6 || loaded.MaxDispatchFailures != 5 ||
+		loaded.MaxDAGNodes != 10 || loaded.MaxDAGEdges != 20 {
+		t.Fatalf("orchestration keys not applied: %+v", loaded)
+	}
+}

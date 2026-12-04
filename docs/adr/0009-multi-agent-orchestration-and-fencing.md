@@ -1,6 +1,6 @@
 # Multi-agent orchestration and assignment fencing
 
-**Status:** proposed (2026-12-01; Phase 2–4 contract from `docs/ORCA.md`; not implemented in this branch)
+**Status:** accepted for Phase 2/3 (2026-12-04; implemented in this branch); Phase 4 contract remains proposed
 
 ## Context
 
@@ -49,31 +49,46 @@ are DAG nodes.
 Schema (both `internal/store/schema.sql` and `migrations/001_init.sql`):
 
 ```sql
--- edge: ticket_id waits for depends_on
-CREATE TABLE ticket_deps (
-  ticket_id   INTEGER NOT NULL,
-  depends_on  INTEGER NOT NULL,
+CREATE TABLE runs (
+  id          TEXT PRIMARY KEY,
+  objective   TEXT NOT NULL DEFAULT '',
+  coordinator TEXT NOT NULL,
+  status      TEXT NOT NULL DEFAULT 'active', -- active|completed|failed|cancelled
+  max_depth   INTEGER NOT NULL DEFAULT 4,
   created_at  INTEGER NOT NULL,
-  PRIMARY KEY (ticket_id, depends_on)
+  updated_at  INTEGER NOT NULL,
+  ended_at    INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX idx_ticket_deps_dep ON ticket_deps(depends_on);
 
--- tickets gains:
---   delivery_gate TEXT NOT NULL DEFAULT 'ready'  -- ready|deps_waiting|deps_blocked
---   dag_root      INTEGER NOT NULL DEFAULT 0     -- run identity (0 = self)
+CREATE TABLE ticket_deps (
+  ticket_id            INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+  depends_on_ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+  condition            TEXT NOT NULL DEFAULT 'succeeded', -- succeeded|settled
+  created_at           INTEGER NOT NULL,
+  PRIMARY KEY (ticket_id, depends_on_ticket_id)
+);
+
+-- messages gains: run_id, parent_task_id, depends_on_json,
+--   assignment_id, fence_epoch, delivery_gate, workspace_hint
+-- tickets gains: run_id, parent_ticket_id, depth, deps_state,
+--   consecutive_failures, circuit_broken, reopen_count, workspace_hint
+-- ticket_assignments gains: attempt_no, fence_epoch, outcome,
+--   lease_paused_at, last_heartbeat_at, start_seq
 ```
 
 Rules:
 
 - A task created with `depends_on: [<ticket ids>]` is stored with
-  `delivery_gate='deps_waiting'` and is not deliverable until every dependency is
-  `state='done'`.
+  `messages.delivery_gate='deps_waiting'` and `tickets.deps_state='waiting_deps'`.
+  It is not visible to `VisibleTo`/`ScopeHead` and cannot be acked until every
+  dependency satisfies its edge condition.
 - Dependency completion is evaluated in the projector (`internal/work`), which
-  flips `deps_waiting → ready` and calls the gateway's `notifyPeers(assignee)`.
-  A cancelled/failed dependency flips to `deps_blocked`; the assignee is notified,
-  but the task is never auto-delivered.
-- Cycle detection runs on edge insertion (`dag_cycle` rejection). The depth and
-  fan-out of a run are bounded by config (`max_dag_nodes`, `max_dag_edges`).
+  flips `deps_waiting → ready` and calls `OnTaskUnblocked` (directed SSE wake +
+  admin event + Muse warm wake) after the transaction commits. A cancelled/failed
+  dependency flips to `dep_failed` / `person/dep_failed`; the task is never
+  auto-delivered.
+- Cycle detection runs on edge insertion (`cyclic_dependency` rejection); the
+  guard bounds DAG size with `max_dag_nodes` / `max_dag_edges`.
 - The console shows the DAG; the agent-facing view stays `GET /tickets`.
 - A blocked task is still a Ticket: it can be inspected, reassigned, or cancelled.
 
@@ -82,9 +97,10 @@ of “ready”.
 
 ### 2. Assignment generations and authority (Phase 3)
 
-`ticket_assignments` already has `id`, `status`, `lease_expires_at`,
-`ended_reason`. The **assignment id is the generation**. The latest row with
-`status != 'ended'` is the only authoritative owner of a Ticket.
+`ticket_assignments` carries `attempt_no` and `fence_epoch` (both monotonic per
+ticket, first generation = 1), plus `outcome`. The latest row with
+`status != 'ended'` is the only authoritative owner of a Ticket; `id`,
+`attempt_no` and `fence_epoch` are all checked when a client supplies them.
 
 The guard changes from “compare against the opening task's `Recipient`” to:
 
@@ -98,47 +114,62 @@ Every handshake (`status`, `result`, `permission_request`, `permission_decision`
 carries the ticket id (already derivable from `in_reply_to`/thread). If the peer
 is not the latest live assignee:
 
-- the write is rejected with `409 stale_assignment`;
-- the receipt includes `data.current_assignee` and `data.generation`;
+- the write is rejected with `409 assignment_fenced`;
+- a third party (never a prior assignee) gets `403 permission_not_authorized`;
 - the old assignee's write never mutates the Ticket.
 
 `ReassignTicket` stays a single transaction and bumps the generation by ending the
 old row and inserting a new one. `EnsureAssignment` is idempotent for the current
-assignee and never re-arms an expired lease.
+assignee and never re-arms an expired/abandoned lease. `ClaimTicket` only admits
+an unassigned pool ticket or the peer's own pending generation; `RenewAssignment`
+requires the exact live generation; `AbandonAssignment` ends it as `abandoned`.
+`ExpireAssignmentLeasesWithTickets` skips paused leases and counts one failure per
+expired generation.
 
 This fixes the authority inversion without changing the message wire shape: the
 fields already exist; only the server-side predicate changes.
 
 ### 3. Consecutive-failure circuit breaker (Phase 3)
 
-Add to `tickets`:
+`tickets` gains:
 
 ```sql
 consecutive_failures INTEGER NOT NULL DEFAULT 0;
+circuit_broken       INTEGER NOT NULL DEFAULT 0;
 ```
 
 Rules:
 
-- A `status=failed` (or a terminal `result` explicitly marked failed) from the
-  current assignee increments the counter.
-- Any `status=ready`, successful `result`, or reassignment resets it.
-- Three consecutive failures (config `max_consecutive_failures`, default 3) set
-  `stage='circuit_broken'`, end the assignment with `ended_reason='circuit_broken'`,
-  and notify the operator. Automatic re-dispatch stops; only an operator command
-  (reassign or explicit reset) clears it.
+- A `status=failed` (or an abandon/expired lease) from the current generation
+  increments the counter exactly once (`ticket_assignments.outcome=''` guard).
+- `status=ready`, a working signal (`started`/`progress`/`resumed`), or a
+  successful `result` resets `consecutive_failures` to zero.
+- Reassignment **preserves** `consecutive_failures`; that is what lets
+  `max_dispatch_failures` trip the circuit across executor generations.
+  Reassignment never clears a tripped circuit.
+- Only `POST /admin/tickets/{id}/reopen` resets a tripped circuit.
+- `ticket_assignments.start_seq` records the message-log position at which a
+  generation began. The projector ignores older status/result rows when
+  deriving the stage for generations after the first, so Reopen/Reassign cannot
+  be immediately re-closed by history (including same-second failures).
+- `max_dispatch_failures` (default 3) sets `circuit_broken=1`,
+  `stage='person/circuit_broken'`, ends the assignment with
+  `ended_reason='circuit_broken'`, and notifies the operator. Automatic
+  re-dispatch stops; only `POST /admin/tickets/{id}/reopen` clears it.
 - The existing thread fuse is unchanged. Fuse = “too many messages”; circuit =
   “the same work keeps failing”.
 
 ### 4. Delegation-depth guard (Phase 3)
 
-Add to `tickets`:
+`tickets` gains:
 
 ```sql
-delegation_depth INTEGER NOT NULL DEFAULT 0;
+parent_ticket_id INTEGER NOT NULL DEFAULT 0;
+depth            INTEGER NOT NULL DEFAULT 0;
 ```
 
-A task created from an existing Ticket inherits `parent.delegation_depth + 1`.
-`max_delegation_depth` (config, default 4) bounds it. Over the limit:
+A task created from an existing Ticket inherits `parent.depth + 1`.
+`max_delegation_depth` (config, default 4) and `runs.max_depth` bound it. Over the limit:
 
 - the send is rejected with `409 delegation_depth_exceeded`;
 - the receipt says `next_steps: ["escalate_to_human"]`;
@@ -169,7 +200,7 @@ Rules:
 - **Never auto-reassign on `unverifiable`.** Reassignment requires an operator or
   an explicit new assignment.
 - A late `result` from an `unverifiable` executor is accepted if its assignment is
-  still the latest live generation; otherwise it is `stale_assignment`.
+  still the latest live generation; otherwise it is `assignment_fenced`.
 - `GET /tickets` and `/admin/attention` expose the tri-state value; the old
   `online` boolean remains as a derived convenience field for compatibility.
 
@@ -184,8 +215,8 @@ decision_gate = none | pending | approved | rejected
 
 Rules:
 
-- While `pending`, the assignment lease clock is **paused**: `lease_expires_at`
-  is extended by the time spent waiting (stored as `lease_paused_at`).
+- While `pending`, `ticket_assignments.lease_paused_at` freezes the clock;
+  `ResumeAssignmentLease` adds the paused interval back to `lease_expires_at`.
 - Approval resumes the lease with the remaining duration; rejection ends the
   assignment with `ended_reason='decision_rejected'` and keeps the evidence.
 - The gate is per Ticket, not per message. A message-level hold remains valid for
@@ -203,8 +234,8 @@ stay):
 ```json
 {
   "ok": false,
-  "error": "stale_assignment: ticket 42 is owned by dave (generation 7)",
-  "code": "stale_assignment",
+  "error": "assignment_fenced: ticket 42 is owned by dave (generation 7)",
+  "code": "assignment_fenced",
   "effects_applied": false,
   "retryable": false,
   "next_steps": ["stop_writing", "escalate_to_human"],
@@ -272,9 +303,9 @@ Rules:
 
 | Failure | Behaviour |
 |---|---|
-| Dependency cancelled | `deps_blocked`; notify assignee; no auto-delivery |
+| Dependency cancelled | `dep_failed` / `person/dep_failed`; notify assignee; no auto-delivery |
 | DAG cycle | Reject edge with `dag_cycle`; existing graph unchanged |
-| Stale generation writes | `409 stale_assignment`; no mutation |
+| Stale generation writes | `409 assignment_fenced`; no mutation |
 | Three failures | `circuit_broken`; assignment ended; operator notified |
 | Delegation too deep | `409 delegation_depth_exceeded`; parent unchanged |
 | Silent executor | `unverifiable`; lease paused; operator probe; no reassignment |

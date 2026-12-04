@@ -99,6 +99,13 @@ type Config struct {
 	MaxPreAuthPerIP       int `toml:"max_pre_auth_per_ip"`
 	MaxPreAuthFailsPerMin int `toml:"max_pre_auth_fails_per_min"`
 
+	// Phase 2/3 orchestration bounds (ADR-0009). All values are positive
+	// hard caps; guard.Limits keeps zero = unlimited for hand-built tests.
+	MaxDelegationDepth  int `toml:"max_delegation_depth"`
+	MaxDispatchFailures int `toml:"max_dispatch_failures"`
+	MaxDAGNodes         int `toml:"max_dag_nodes"`
+	MaxDAGEdges         int `toml:"max_dag_edges"`
+
 	// Assistant profile (§8.7): self-reported capabilities + usual tasks.
 	// The server nudges online peers to refresh via heartbeat when the
 	// profile is older than this. 0 disables the nudge.
@@ -191,6 +198,10 @@ func Default() *Config {
 		StreamWriteTimeoutSecs:       10,
 		MaxPreAuthPerIP:              16,
 		MaxPreAuthFailsPerMin:        30,
+		MaxDelegationDepth:           4,
+		MaxDispatchFailures:          3,
+		MaxDAGNodes:                  100,
+		MaxDAGEdges:                  200,
 		ProfileRefreshDays:           7,
 		MaxRoomMembers:               16,
 		RoomFuseMaxMessages:          60,
@@ -251,6 +262,8 @@ func Load(path string) (*Config, error) {
 		"stream_keepalive_secs":  true, "stream_max_per_peer": true,
 		"stream_write_timeout_secs": true,
 		"max_pre_auth_per_ip":       true, "max_pre_auth_fails_per_min": true,
+		"max_delegation_depth": true, "max_dispatch_failures": true,
+		"max_dag_nodes": true, "max_dag_edges": true,
 		"profile_refresh_days": true,
 		"max_room_members":     true, "room_fuse_max_messages": true,
 		"room_fuse_window_secs": true,
@@ -364,6 +377,18 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxPreAuthFailsPerMin < 0 {
 		return fmt.Errorf("max_pre_auth_fails_per_min must be >= 0")
+	}
+	if c.MaxDelegationDepth < 1 || c.MaxDelegationDepth > 32 {
+		return fmt.Errorf("max_delegation_depth must be 1-32")
+	}
+	if c.MaxDispatchFailures < 1 || c.MaxDispatchFailures > 20 {
+		return fmt.Errorf("max_dispatch_failures must be 1-20")
+	}
+	if c.MaxDAGNodes < 1 || c.MaxDAGNodes > 1000 {
+		return fmt.Errorf("max_dag_nodes must be 1-1000")
+	}
+	if c.MaxDAGEdges < 1 || c.MaxDAGEdges > 5000 {
+		return fmt.Errorf("max_dag_edges must be 1-5000")
 	}
 	if c.ProfileRefreshDays < 0 {
 		return fmt.Errorf("profile_refresh_days must be >= 0")

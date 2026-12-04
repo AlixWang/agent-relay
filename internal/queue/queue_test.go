@@ -1,11 +1,13 @@
 package queue
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/AlixWang/agent-relay/internal/guard"
 	"github.com/AlixWang/agent-relay/internal/store"
+	"github.com/AlixWang/agent-relay/internal/work"
 )
 
 func openTestStore(t *testing.T) store.Store {
@@ -297,5 +299,54 @@ func TestPermissionRequestIsAtomic(t *testing.T) {
 		t.Fatal("expected duplicate_id")
 	} else if r, ok := err.(*guard.Rejection); !ok || r.Code != "duplicate_id" {
 		t.Fatalf("wrong code: %v", err)
+	}
+}
+
+// A held task still needs its DAG edges recorded synchronously, including a
+// non-default dep_condition. Otherwise Rebuild falls back to "succeeded".
+func TestHeldTaskRecordsSettledDependency(t *testing.T) {
+	st := openTestStore(t)
+	mustPeer(t, st, "muse-a")
+	mustPeer(t, st, "muse-b")
+	now := time.Now().Unix()
+	up, err := st.InsertMessage(&store.Message{ID: "up", Sender: "muse-a", Recipient: "muse-b",
+		Kind: "task", RootID: "muse-a/up", Payload: "upstream task with real content", CreatedAt: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateTicket(&store.Ticket{ID: up, ThreadRoot: "muse-a/up", Requester: "muse-a",
+		Assignee: "muse-b", State: "open", Stage: "working", CreatedAt: now, UpdatedAt: now, LastSeq: up}); err != nil {
+		t.Fatal(err)
+	}
+	q := testSvc(st)
+	res, err := q.SendWithMeta(&SendRequest{ID: "held-dep", To: "muse-b", From: "muse-a",
+		Kind: "task", RequiresApproval: true, DependsOn: []int64{up}, DepCondition: "settled",
+		Payload: "held downstream task with a settled dependency"}, now)
+	if err != nil {
+		t.Fatalf("send held: %v", err)
+	}
+	if !res.Held || res.DeliveryGate != "deps_waiting" {
+		t.Fatalf("result: %+v", res)
+	}
+	deps, err := st.TicketDeps(res.Seq)
+	if err != nil || len(deps) != 1 || deps[0].Condition != "settled" {
+		t.Fatalf("deps before rebuild: %+v %v", deps, err)
+	}
+	tk, _ := st.GetTicket(res.Seq)
+	if tk == nil || tk.Stage != "person/approval" || tk.DepsState != "waiting_deps" {
+		t.Fatalf("held ticket: %+v", tk)
+	}
+	w := work.New(st, 300)
+	w.SetPolicyVersion("test")
+	if err := w.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	deps, err = st.TicketDeps(res.Seq)
+	if err != nil || len(deps) != 1 || deps[0].Condition != "settled" {
+		t.Fatalf("deps after rebuild: %+v %v", deps, err)
+	}
+	tk, _ = st.GetTicket(res.Seq)
+	if tk == nil || tk.Stage != "person/approval" || tk.DepsState != "waiting_deps" {
+		t.Fatalf("held ticket after rebuild: %+v", tk)
 	}
 }

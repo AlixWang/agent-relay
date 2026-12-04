@@ -47,5 +47,11 @@ func (s *Server) handleAdminHealth(w http.ResponseWriter, r *http.Request) {
 		streamBlock["draining"] = st.Draining
 	}
 	body["stream"] = streamBlock
+	if active, waiting, broken, err := s.st.CountOrchestrationStats(); err == nil {
+		body["orchestration"] = map[string]any{
+			"active_runs": active, "waiting_deps_tickets": waiting,
+			"circuit_broken_tickets": broken,
+		}
+	}
 	writeJSON(w, 200, body)
 }

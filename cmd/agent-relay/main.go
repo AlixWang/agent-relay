@@ -124,6 +124,8 @@ func main() {
 	_ = st.UpsertPolicyVersion(g.PolicyVersion(), g.PolicyRules(), time.Now().Unix())
 	workSvc.SetPolicyVersion(g.PolicyVersion())
 	workSvc.SetTicketTTLDays(cfg.MessageTTLDays)
+	workSvc.SetMaxDispatchFailures(cfg.MaxDispatchFailures)
+	workSvc.SetMaxDAGEdges(cfg.MaxDAGEdges)
 	fx := effects.New(st)
 	fx.RegisterWebhook()
 	if err := prompts.RecordTemplateRevisions(st, time.Now().Unix()); err != nil {
@@ -277,6 +279,10 @@ func main() {
 	gw.SetStream(streamHub)
 	adminHub := stream.NewAdminHub(50)
 	gw.SetAdminStream(adminHub)
+	// Orchestration liveness + DAG unlock hooks (ADR-0009). The callback runs
+	// outside the store transaction: directed SSE wake + admin event + Muse.
+	workSvc.SetLivePeersFunc(streamHub.LivePeers)
+	workSvc.OnTaskUnblocked = gw.NotifyTaskUnblocked
 	gw.SetMuse(museSvc)
 	gw.SetMCP(mcpSrv)
 	if resSvc != nil {

@@ -6,11 +6,13 @@ package guard
 import (
 	"crypto/sha256"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode"
 
 	"github.com/AlixWang/agent-relay/internal/auth"
+	"github.com/AlixWang/agent-relay/internal/stages"
 	"github.com/AlixWang/agent-relay/internal/store"
 )
 
@@ -31,6 +33,16 @@ type Envelope struct {
 	Detail        string
 	Decision      string // allow|deny
 	ExpiresInSecs int64
+	// Orchestration metadata (ADR-0009). DependsOn is normalized by Check
+	// into Verdict.NormalizedDeps; AssignmentID/FenceEpoch are the sender's
+	// claimed generation for fencing.
+	RunID         string
+	ParentTaskID  string
+	DependsOn     []int64
+	DepCondition  string
+	AssignmentID  int64
+	FenceEpoch    int64
+	WorkspaceHint string
 }
 
 // Limits configures the fuse and rate limiter (DESIGN §6.1) plus the
@@ -55,6 +67,13 @@ type Limits struct {
 	// after FuseMaxAgeSecs. <=0 disables.
 	RoomFuseMaxMessages int
 	RoomFuseWindowSecs  int64
+	// Orchestration bounds (ADR-0009). <=0 keeps the historical unlimited
+	// behaviour for hand-built Limits literals; config always supplies the
+	// documented positive defaults through LimitsFromConfig.
+	MaxDelegationDepth  int
+	MaxDispatchFailures int
+	MaxDAGNodes         int
+	MaxDAGEdges         int
 }
 
 // Rejection is a machine-readable send refusal.
@@ -70,6 +89,14 @@ func (r *Rejection) Error() string { return r.Code + ": " + r.Reason }
 type Verdict struct {
 	RootID string
 	Held   bool // requires_approval → held server-side, caller returns 202
+	// Orchestration result (ADR-0009): the delivery gate to persist on the
+	// message, the resolved delegation depth/parent, and the normalized DAG
+	// edges the queue must create synchronously.
+	DeliveryGate   string
+	Depth          int
+	ParentTicketID int64
+	NormalizedDeps []int64
+	DepCondition   string
 }
 
 // Guard holds rate-limiter state.
@@ -239,6 +266,16 @@ func (g *Guard) Check(env *Envelope, now int64) (*Verdict, error) {
 		}
 	}
 
+	// Result authority is checked before the loop heuristic: a stale
+	// assignee must get assignment_fenced even if its payload would also
+	// look like a courtesy loop.
+	if env.Kind == "result" {
+		if task := g.taskOfResult(env); task != nil {
+			if err := g.checkAssignmentFence(env, task); err != nil {
+				return nil, err
+			}
+		}
+	}
 	// Handshake kinds skip the loop heuristic: allow/deny/started are short
 	// by design and would otherwise trip courtesy-loop/4-hop rules.
 	if !isHandshakeKind(env.Kind) {
@@ -254,13 +291,20 @@ func (g *Guard) Check(env *Envelope, now int64) (*Verdict, error) {
 		}
 	}
 
+	verdict := &Verdict{RootID: rootID}
+	if env.Kind == "task" {
+		if err := g.prepareTaskDAG(env, verdict); err != nil {
+			return nil, err
+		}
+	}
 	// Approval gate: held server-side, delivered only after human approval.
 	if env.RequiresApproval {
 		_ = g.st.AppendAudit(env.From, "message.held",
 			fmt.Sprintf("thread=%s id=%s", rootID, env.ID), now)
-		return &Verdict{RootID: rootID, Held: true}, nil
+		verdict.Held = true
+		return verdict, nil
 	}
-	return &Verdict{RootID: rootID}, nil
+	return verdict, nil
 }
 
 // RecordHit notes a successful send for rate accounting. Call after insert.
@@ -268,6 +312,308 @@ func (g *Guard) RecordHit(sender string, now int64) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.hits[sender] = append(g.hits[sender], now)
+}
+
+// prepareTaskDAG validates and normalizes the Run/DAG metadata of a new
+// task: run existence/status, delegation depth, dependency existence and
+// limits, and whether the delivery gate must start closed.
+func (g *Guard) prepareTaskDAG(env *Envelope, verdict *Verdict) error {
+	var run *store.Run
+	if env.RunID != "" {
+		r, err := g.st.GetRun(env.RunID)
+		if err != nil {
+			return err
+		}
+		if r == nil {
+			return &Rejection{Code: "bad_message", Reason: "unknown run " + env.RunID}
+		}
+		if r.Status != "active" {
+			return &Rejection{Code: "run_not_active", Reason: "run " + env.RunID + " is " + r.Status}
+		}
+		run = r
+	}
+	parent, parentMsg, err := g.parentTicket(env)
+	if err != nil {
+		return err
+	}
+	depth := 0
+	if parent != nil {
+		depth = parent.Depth + 1
+		verdict.ParentTicketID = parent.ID
+		if env.RunID == "" {
+			env.RunID = parent.RunID
+		}
+		if env.ParentTaskID == "" && parentMsg != nil {
+			env.ParentTaskID = parentMsg.ID
+		}
+		if env.WorkspaceHint == "" {
+			env.WorkspaceHint = parent.WorkspaceHint
+		}
+	}
+	// A child task inherits its parent's Run. Validate the inherited run
+	// exactly like an explicit one so a cancelled run cannot grow silently.
+	if run == nil && env.RunID != "" {
+		r, err := g.st.GetRun(env.RunID)
+		if err != nil {
+			return err
+		}
+		if r == nil {
+			return &Rejection{Code: "bad_message", Reason: "unknown run " + env.RunID}
+		}
+		if r.Status != "active" {
+			return &Rejection{Code: "run_not_active", Reason: "run " + env.RunID + " is " + r.Status}
+		}
+		run = r
+	}
+	maxDepth := g.limits.MaxDelegationDepth
+	if run != nil && run.MaxDepth > 0 && (maxDepth <= 0 || run.MaxDepth < maxDepth) {
+		maxDepth = run.MaxDepth
+	}
+	if maxDepth > 0 && depth > maxDepth {
+		return &Rejection{Code: "delegation_depth_exceeded",
+			Reason: fmt.Sprintf("delegation depth %d exceeds max_delegation_depth %d", depth, maxDepth)}
+	}
+	verdict.Depth = depth
+
+	deps, err := normalizeDeps(env.DependsOn)
+	if err != nil {
+		return err
+	}
+	cond := strings.TrimSpace(env.DepCondition)
+	if cond == "" {
+		cond = "succeeded"
+	}
+	if cond != "succeeded" && cond != "settled" {
+		return &Rejection{Code: "bad_message", Reason: "depends_on condition must be succeeded or settled"}
+	}
+	verdict.DepCondition = cond
+	verdict.NormalizedDeps = deps
+
+	if env.RunID != "" {
+		nodes, err := g.st.CountRunTickets(env.RunID)
+		if err != nil {
+			return err
+		}
+		if g.limits.MaxDAGNodes > 0 && nodes+1 > g.limits.MaxDAGNodes {
+			return &Rejection{Code: "dag_limit_exceeded",
+				Reason: fmt.Sprintf("run has %d tickets; max_dag_nodes is %d", nodes, g.limits.MaxDAGNodes)}
+		}
+		edges, err := g.st.CountRunEdges(env.RunID)
+		if err != nil {
+			return err
+		}
+		if g.limits.MaxDAGEdges > 0 && edges+len(deps) > g.limits.MaxDAGEdges {
+			return &Rejection{Code: "dag_limit_exceeded",
+				Reason: fmt.Sprintf("run has %d edges; max_dag_edges is %d", edges, g.limits.MaxDAGEdges)}
+		}
+	}
+
+	waiting := false
+	for _, depID := range deps {
+		dep, err := g.st.GetTicket(depID)
+		if err != nil {
+			return err
+		}
+		if dep == nil {
+			return &Rejection{Code: "bad_dependency", Reason: fmt.Sprintf("unknown dependency ticket %d", depID)}
+		}
+		if cond == "settled" {
+			if dep.State == "open" {
+				waiting = true
+			}
+			continue
+		}
+		switch {
+		case dep.State == "done" && dep.Stage == stages.Done:
+			// satisfied
+		case depFailed(dep):
+			return &Rejection{Code: "dependency_failed",
+				Reason: fmt.Sprintf("dependency ticket %d is %s/%s", depID, dep.State, dep.Stage)}
+		default:
+			waiting = true
+		}
+	}
+	if waiting {
+		verdict.DeliveryGate = "deps_waiting"
+	}
+	return nil
+}
+
+func normalizeDeps(in []int64) ([]int64, error) {
+	seen := make(map[int64]bool, len(in))
+	out := make([]int64, 0, len(in))
+	for _, id := range in {
+		if id <= 0 {
+			return nil, &Rejection{Code: "bad_dependency", Reason: "dependency ticket id must be positive"}
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+func depFailed(t *store.Ticket) bool {
+	if t == nil {
+		return false
+	}
+	if t.State == "cancelled" || t.State == "failed" {
+		return true
+	}
+	switch t.Stage {
+	case stages.PersonFailed, stages.PersonCircuitBroken, stages.PersonDepFailed:
+		return true
+	}
+	return false
+}
+
+// parentTicket resolves the nearest ancestor task/ticket. ParentTaskID wins
+// over InReplyTo; a numeric ParentTaskID is also accepted as a ticket id so a
+// console/curl caller can pass the projection id directly.
+func (g *Guard) parentTicket(env *Envelope) (*store.Ticket, *store.Message, error) {
+	ids := make([]string, 0, 2)
+	if env.ParentTaskID != "" {
+		ids = append(ids, env.ParentTaskID)
+	}
+	if env.InReplyTo != "" && env.InReplyTo != env.ParentTaskID {
+		ids = append(ids, env.InReplyTo)
+	}
+	for _, id := range ids {
+		if n, err := strconv.ParseInt(id, 10, 64); err == nil && n > 0 {
+			if t, err := g.st.GetTicket(n); err != nil {
+				return nil, nil, err
+			} else if t != nil {
+				return t, nil, nil
+			}
+		}
+		seen := map[string]bool{}
+		cur := id
+		for depth := 0; depth < 64 && cur != ""; depth++ {
+			if seen[cur] {
+				break
+			}
+			seen[cur] = true
+			msgs, err := g.st.GetByIDAnySender(cur)
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(msgs) == 0 {
+				break
+			}
+			m := msgs[0]
+			for _, cand := range msgs {
+				if cand.Kind == "task" {
+					m = cand
+					break
+				}
+			}
+			if m.Kind == "task" {
+				if t, err := g.st.GetTicket(m.Seq); err != nil {
+					return nil, nil, err
+				} else if t != nil {
+					return t, m, nil
+				}
+			}
+			if tid, err := g.st.MessageTicket(m.Seq); err != nil {
+				return nil, nil, err
+			} else if tid != 0 {
+				if t, err := g.st.GetTicket(tid); err != nil {
+					return nil, nil, err
+				} else if t != nil {
+					return t, m, nil
+				}
+			}
+			cur = m.InReplyTo
+		}
+	}
+	return nil, nil, nil
+}
+
+// taskOfResult returns the task a result directly answers, if any.
+func (g *Guard) taskOfResult(env *Envelope) *store.Message {
+	if env.InReplyTo == "" {
+		return nil
+	}
+	msgs, err := g.st.GetByIDAnySender(env.InReplyTo)
+	if err != nil {
+		return nil
+	}
+	for _, m := range msgs {
+		if m.Kind == "task" {
+			return m
+		}
+	}
+	return nil
+}
+
+// authoritativeAssignee is the latest live generation's assignee, falling
+// back to the opening task's recipient for legacy rows with no assignment.
+func (g *Guard) authoritativeAssignee(task *store.Message) string {
+	if task == nil {
+		return ""
+	}
+	latest, err := g.st.LatestAssignment(task.Seq)
+	if err == nil && latest != nil && latest.Status != store.AssignmentEnded {
+		return latest.Assignee
+	}
+	return task.Recipient
+}
+
+// checkAssignmentFence fixes the reassignment authority inversion: after a
+// reassign, the new generation owns the ticket and the old assignee is fenced
+// with 409 assignment_fenced. A third party gets 403.
+func (g *Guard) checkAssignmentFence(env *Envelope, task *store.Message) error {
+	latest, err := g.st.LatestAssignment(task.Seq)
+	if err != nil {
+		return err
+	}
+	if latest == nil {
+		return nil // legacy path: no ticket/assignment, keep task.Recipient rules
+	}
+	if env.Kind == "status" && env.Status == "cancelled" {
+		if env.From == task.Sender {
+			return nil
+		}
+		if latest.Status != store.AssignmentEnded && env.From == latest.Assignee {
+			return nil
+		}
+		if env.From == task.Recipient {
+			return &Rejection{Code: "assignment_fenced",
+				Reason: "the previous assignee is fenced; only the current assignment may cancel"}
+		}
+		if prior, _ := g.st.WasPriorAssignee(task.Seq, env.From); prior {
+			return &Rejection{Code: "assignment_fenced",
+				Reason: "this assignment generation has ended; cancel must come from the current owner"}
+		}
+		return &Rejection{Code: "permission_not_authorized", Reason: "only the task sender or current assignee may cancel"}
+	}
+	if latest.Status == store.AssignmentEnded {
+		return &Rejection{Code: "assignment_fenced",
+			Reason: "the assignment generation has ended; wait for a reassign"}
+	}
+	if env.From != latest.Assignee {
+		if env.From == task.Recipient {
+			return &Rejection{Code: "assignment_fenced",
+				Reason: "the previous assignee is fenced; the current assignee owns this ticket"}
+		}
+		if prior, _ := g.st.WasPriorAssignee(task.Seq, env.From); prior {
+			return &Rejection{Code: "assignment_fenced",
+				Reason: "this assignment generation has ended"}
+		}
+		return &Rejection{Code: "permission_not_authorized",
+			Reason: "write must come from the current assignee"}
+	}
+	if env.AssignmentID > 0 && env.AssignmentID != latest.ID {
+		return &Rejection{Code: "assignment_fenced",
+			Reason: fmt.Sprintf("assignment id %d is stale (current %d)", env.AssignmentID, latest.ID)}
+	}
+	if env.FenceEpoch > 0 && env.FenceEpoch != latest.FenceEpoch {
+		return &Rejection{Code: "assignment_fenced",
+			Reason: fmt.Sprintf("fence epoch %d is stale (current %d)", env.FenceEpoch, latest.FenceEpoch)}
+	}
+	return nil
 }
 
 func (g *Guard) findReplyParent(env *Envelope) (*store.Message, error) {
@@ -546,6 +892,15 @@ func (g *Guard) checkHandshake(env *Envelope, rootID string, now int64) error {
 	if task.RootID != "" && rootID != task.RootID {
 		return &Rejection{Code: "bad_permission_ref", Reason: "handshake is in a different thread than its task"}
 	}
+	// Assignment generation fence (ADR-0009 §2): the latest live generation
+	// owns the ticket. This runs before the direction rules so an old assignee
+	// gets 409 assignment_fenced, not a misleading 403.
+	if env.Kind == "status" || env.Kind == "permission_request" {
+		if err := g.checkAssignmentFence(env, task); err != nil {
+			return err
+		}
+	}
+	assignee := g.authoritativeAssignee(task)
 	switch env.Kind {
 	case "status":
 		if !validHandshakeStatuses[env.Status] {
@@ -553,9 +908,9 @@ func (g *Guard) checkHandshake(env *Envelope, rootID string, now int64) error {
 		}
 		if env.Status == "cancelled" {
 			// Either side may cancel: the task sender or its recipient.
-			if env.From != task.Sender && env.From != task.Recipient {
+			if env.From != task.Sender && env.From != assignee {
 				return &Rejection{Code: "permission_not_authorized",
-					Reason: "only the task sender or recipient may cancel"}
+					Reason: "only the task sender or current assignee may cancel"}
 			}
 			if done, err := g.st.HasTaskTerminal(env.From, env.InReplyTo); err != nil {
 				return err
@@ -566,9 +921,9 @@ func (g *Guard) checkHandshake(env *Envelope, rootID string, now int64) error {
 			return nil
 		}
 		// Lifecycle signals come from the task recipient (B) only.
-		if env.From != task.Recipient || env.To != task.Sender {
+		if env.From != assignee || env.To != task.Sender {
 			return &Rejection{Code: "permission_not_authorized",
-				Reason: "lifecycle status must flow from the task recipient back to its sender"}
+				Reason: "lifecycle status must flow from the current assignee back to the task sender"}
 		}
 		if env.Status == "started" {
 			if done, err := g.st.HasTaskTerminal(env.From, env.InReplyTo); err != nil {
@@ -609,9 +964,9 @@ func (g *Guard) checkHandshake(env *Envelope, rootID string, now int64) error {
 		return nil
 	case "permission_request":
 		// Requests come from the task recipient (B) back to its sender (A).
-		if env.From != task.Recipient || env.To != task.Sender {
+		if env.From != assignee || env.To != task.Sender {
 			return &Rejection{Code: "permission_not_authorized",
-				Reason: "permission requests must flow from the task recipient back to its sender"}
+				Reason: "permission requests must flow from the current assignee back to the task sender"}
 		}
 		if g.limits.MaxOpenPermissions > 0 {
 			n, err := g.st.CountOpenPermissions(rootID, now)

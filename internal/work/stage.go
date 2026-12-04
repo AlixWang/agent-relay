@@ -71,6 +71,17 @@ func Derive(task *store.Message, msgs []*store.Message, hasOpenPermission bool) 
 		return d
 	}
 
+	// DAG gate (ADR-0009 §1): a ticket waiting on dependencies has no
+	// executor yet. deps_failed is a person decision (replan/cancel).
+	switch task.DeliveryGate {
+	case "deps_waiting":
+		d.Stage = stages.WaitingDeps
+		return d
+	case "deps_failed":
+		d.Stage = stages.PersonDepFailed
+		return d
+	}
+
 	// A result or a terminal status closes this phase's ticket. This is
 	// checked before an open permission so an answer arriving after a
 	// close cannot resurrect the work item.

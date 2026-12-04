@@ -105,6 +105,14 @@ stream_write_timeout_secs = 10
 max_pre_auth_per_ip = 16
 max_pre_auth_fails_per_min = 30
 
+# Orchestration bounds (ADR-0009, Phase 2/3). A Run is a DAG of Tickets;
+# nested delegation depth, consecutive dispatch failures, and DAG size are
+# hard caps enforced by the deterministic guard (no LLM on the path).
+max_delegation_depth = 4
+max_dispatch_failures = 3
+max_dag_nodes = 100
+max_dag_edges = 200
+
 # Assistant profile (DESIGN §8.7): heartbeat nudges a refresh when the
 # self-intro is older than this. 0 disables the nudge.
 profile_refresh_days = 7

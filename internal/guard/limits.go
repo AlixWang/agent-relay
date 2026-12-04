@@ -22,5 +22,9 @@ func LimitsFromConfig(cfg *config.Config) Limits {
 		ProgressThrottleSecs:         cfg.ProgressThrottleSecs,
 		RoomFuseMaxMessages:          cfg.RoomFuseMaxMessages,
 		RoomFuseWindowSecs:           int64(cfg.RoomFuseWindowSecs),
+		MaxDelegationDepth:           cfg.MaxDelegationDepth,
+		MaxDispatchFailures:          cfg.MaxDispatchFailures,
+		MaxDAGNodes:                  cfg.MaxDAGNodes,
+		MaxDAGEdges:                  cfg.MaxDAGEdges,
 	}
 }

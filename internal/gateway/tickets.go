@@ -1,10 +1,12 @@
 package gateway
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 
 	"github.com/AlixWang/agent-relay/internal/store"
+	"github.com/AlixWang/agent-relay/internal/work"
 )
 
 // handleAdminTickets lists projected work items. Admin-only: this is a
@@ -145,8 +147,15 @@ func (s *Server) handleAdminReassign(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	t, err := s.work.Reassign(id, req.Assignee, req.LeaseSecs)
+	if errors.Is(err, work.ErrCircuitBroken) {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"ok": false, "code": "circuit_broken",
+			"error": "circuit_broken: use /admin/tickets/{id}/reopen after review",
+		})
+		return
+	}
 	if err != nil {
-		writeErr(w, 500, "reassign: "+err.Error())
+		s.writeWorkError(w, err)
 		return
 	}
 	if t == nil {
@@ -199,5 +208,283 @@ func (s *Server) handleMyTicketSubscription(w http.ResponseWriter, r *http.Reque
 		writeErr(w, 404, "ticket not found")
 		return
 	}
+	writeJSON(w, 200, map[string]any{"ok": true, "ticket": t})
+}
+
+// ticketID parses the {id} path value shared by every ticket command.
+func ticketID(r *http.Request) (int64, bool) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	return id, err == nil && id > 0
+}
+
+// writeWorkError maps the orchestration sentinels to stable HTTP codes. Every
+// rejection is machine-readable so an agent can decide wait/replan/escalate.
+func (s *Server) writeWorkError(w http.ResponseWriter, err error) {
+	if err == nil {
+		return
+	}
+	code := ""
+	status := http.StatusInternalServerError
+	switch {
+	case errors.Is(err, work.ErrCircuitBroken), errors.Is(err, store.ErrCircuitBroken):
+		code, status = "circuit_broken", http.StatusConflict
+	case errors.Is(err, store.ErrNotClaimable):
+		code, status = "not_claimable", http.StatusConflict
+	case errors.Is(err, store.ErrWaitingDeps):
+		code, status = "waiting_deps", http.StatusConflict
+	case errors.Is(err, store.ErrAssignmentFenced):
+		code, status = "assignment_fenced", http.StatusConflict
+	default:
+		msg := err.Error()
+		switch {
+		case len(msg) >= 17 && msg[:17] == "cyclic_dependency":
+			code, status = "cyclic_dependency", http.StatusConflict
+		case len(msg) >= 14 && msg[:14] == "bad_dependency":
+			code, status = "bad_dependency", http.StatusBadRequest
+		case len(msg) >= 18 && msg[:18] == "dag_limit_exceeded":
+			code, status = "dag_limit_exceeded", http.StatusConflict
+		}
+	}
+	if code == "" {
+		writeErr(w, status, err.Error())
+		return
+	}
+	writeJSON(w, status, map[string]any{"ok": false, "code": code, "error": err.Error()})
+}
+
+func (s *Server) handleMyTicketClaim(w http.ResponseWriter, r *http.Request) {
+	peer, _ := s.authed(w, r)
+	if peer == nil {
+		return
+	}
+	if s.work == nil {
+		writeErr(w, http.StatusServiceUnavailable, "work items are not available")
+		return
+	}
+	id, ok := ticketID(r)
+	if !ok {
+		writeErr(w, 400, "bad ticket id")
+		return
+	}
+	var req struct {
+		LeaseSecs int64 `json:"lease_secs"`
+	}
+	if r.ContentLength != 0 && !s.readJSON(w, r, &req) {
+		return
+	}
+	t, err := s.work.Claim(id, peer.ID, req.LeaseSecs)
+	if err != nil {
+		s.writeWorkError(w, err)
+		return
+	}
+	if t == nil {
+		writeErr(w, 404, "ticket not found")
+		return
+	}
+	s.notifyAdminEvent("ticket.claimed", map[string]any{"id": id, "assignee": peer.ID})
+	writeJSON(w, 200, map[string]any{"ok": true, "ticket": t})
+}
+
+func (s *Server) handleMyTicketRenew(w http.ResponseWriter, r *http.Request) {
+	peer, _ := s.authed(w, r)
+	if peer == nil {
+		return
+	}
+	if s.work == nil {
+		writeErr(w, http.StatusServiceUnavailable, "work items are not available")
+		return
+	}
+	id, ok := ticketID(r)
+	if !ok {
+		writeErr(w, 400, "bad ticket id")
+		return
+	}
+	var req struct {
+		AssignmentID int64 `json:"assignment_id"`
+		FenceEpoch   int64 `json:"fence_epoch"`
+		LeaseSecs    int64 `json:"lease_secs"`
+	}
+	if r.ContentLength != 0 && !s.readJSON(w, r, &req) {
+		return
+	}
+	t, err := s.work.Renew(id, peer.ID, req.AssignmentID, req.FenceEpoch, req.LeaseSecs)
+	if err != nil {
+		s.writeWorkError(w, err)
+		return
+	}
+	if t == nil {
+		writeErr(w, 404, "ticket not found")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "ticket": t})
+}
+
+func (s *Server) handleMyTicketAbandon(w http.ResponseWriter, r *http.Request) {
+	peer, _ := s.authed(w, r)
+	if peer == nil {
+		return
+	}
+	if s.work == nil {
+		writeErr(w, http.StatusServiceUnavailable, "work items are not available")
+		return
+	}
+	id, ok := ticketID(r)
+	if !ok {
+		writeErr(w, 400, "bad ticket id")
+		return
+	}
+	t, err := s.work.Get(id)
+	if err != nil || t == nil {
+		writeErr(w, 404, "ticket not found")
+		return
+	}
+	if t.Assignee != peer.ID {
+		prior, err := s.st.WasPriorAssignee(id, peer.ID)
+		if err != nil {
+			s.writeWorkError(w, err)
+			return
+		}
+		if prior {
+			s.writeWorkError(w, store.ErrAssignmentFenced)
+			return
+		}
+		writeErr(w, 403, "ticket is assigned to another peer")
+		return
+	}
+	t, err = s.work.Abandon(id)
+	if err != nil {
+		s.writeWorkError(w, err)
+		return
+	}
+	s.notifyAdminEvent("ticket.abandoned", map[string]any{"id": id, "assignee": peer.ID})
+	writeJSON(w, 200, map[string]any{"ok": true, "ticket": t})
+}
+
+func (s *Server) handleMyTicketDeps(w http.ResponseWriter, r *http.Request) {
+	peer, _ := s.authed(w, r)
+	if peer == nil {
+		return
+	}
+	if s.work == nil {
+		writeErr(w, http.StatusServiceUnavailable, "work items are not available")
+		return
+	}
+	id, ok := ticketID(r)
+	if !ok {
+		writeErr(w, 400, "bad ticket id")
+		return
+	}
+	t, err := s.work.Get(id)
+	if err != nil || t == nil {
+		writeErr(w, 404, "ticket not found")
+		return
+	}
+	allowed := t.Assignee == peer.ID || t.Requester == peer.ID
+	if !allowed && t.RunID != "" {
+		run, err := s.st.GetRun(t.RunID)
+		if err != nil {
+			s.writeWorkError(w, err)
+			return
+		}
+		if run != nil && run.Coordinator == peer.ID {
+			allowed = true
+		}
+	}
+	if !allowed {
+		writeErr(w, 403, "only the assignee, requester, or run coordinator may edit dependencies")
+		return
+	}
+	s.addTicketDep(w, r, id)
+}
+
+func (s *Server) handleAdminTicketAbandon(w http.ResponseWriter, r *http.Request) {
+	if s.work == nil {
+		writeErr(w, http.StatusServiceUnavailable, "work items are not available")
+		return
+	}
+	id, ok := ticketID(r)
+	if !ok {
+		writeErr(w, 400, "bad ticket id")
+		return
+	}
+	t, err := s.work.Abandon(id)
+	if err != nil {
+		s.writeWorkError(w, err)
+		return
+	}
+	if t == nil {
+		writeErr(w, 404, "ticket not found")
+		return
+	}
+	s.notifyAdminEvent("ticket.abandoned", map[string]any{"id": id, "by": "admin"})
+	writeJSON(w, 200, map[string]any{"ok": true, "ticket": t})
+}
+
+func (s *Server) handleAdminTicketReopen(w http.ResponseWriter, r *http.Request) {
+	if s.work == nil {
+		writeErr(w, http.StatusServiceUnavailable, "work items are not available")
+		return
+	}
+	id, ok := ticketID(r)
+	if !ok {
+		writeErr(w, 400, "bad ticket id")
+		return
+	}
+	var req struct {
+		Assignee  string `json:"assignee"`
+		LeaseSecs int64  `json:"lease_secs"`
+	}
+	if r.ContentLength != 0 && !s.readJSON(w, r, &req) {
+		return
+	}
+	t, err := s.work.Reopen(id, req.Assignee, req.LeaseSecs)
+	if err != nil {
+		s.writeWorkError(w, err)
+		return
+	}
+	if t == nil {
+		writeErr(w, 404, "ticket not found")
+		return
+	}
+	s.notifyPeers(t.Assignee)
+	s.notifyAdminEvent("ticket.reopened", map[string]any{"id": id, "assignee": t.Assignee})
+	writeJSON(w, 200, map[string]any{"ok": true, "ticket": t})
+}
+
+func (s *Server) handleAdminTicketDeps(w http.ResponseWriter, r *http.Request) {
+	if s.work == nil {
+		writeErr(w, http.StatusServiceUnavailable, "work items are not available")
+		return
+	}
+	id, ok := ticketID(r)
+	if !ok {
+		writeErr(w, 400, "bad ticket id")
+		return
+	}
+	s.addTicketDep(w, r, id)
+}
+
+func (s *Server) addTicketDep(w http.ResponseWriter, r *http.Request, id int64) {
+	var req struct {
+		DependsOnTicketID int64  `json:"depends_on_ticket_id"`
+		Condition         string `json:"condition"`
+	}
+	if !s.readJSON(w, r, &req) {
+		return
+	}
+	if req.DependsOnTicketID <= 0 {
+		writeErr(w, 400, "depends_on_ticket_id is required")
+		return
+	}
+	t, err := s.work.AddDep(id, req.DependsOnTicketID, req.Condition)
+	if err != nil {
+		s.writeWorkError(w, err)
+		return
+	}
+	if t == nil {
+		writeErr(w, 404, "ticket not found")
+		return
+	}
+	s.notifyAdminEvent("ticket.deps_updated", map[string]any{"id": id, "depends_on": req.DependsOnTicketID})
 	writeJSON(w, 200, map[string]any{"ok": true, "ticket": t})
 }

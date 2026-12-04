@@ -11,7 +11,8 @@
 > 传输继续是 HTTP+JSON+SSE，不引入 WebSocket/X25519。
 >
 > 本分支已实现 **Phase 0（本文 + ADR-0008/0009 + ROADMAP）** 与
-> **Phase 1（Relay 传输韧性、定向 Hub、事件驱动投影）**；Phase 2–5 是后续契约。
+> **Phase 1（Relay 传输韧性、定向 Hub、事件驱动投影）**、**Phase 2（Run + Task DAG）**、
+> **Phase 3（Assignment 代际围栏/熔断/深度/三态存活/原子认领）**；Phase 4–5 是后续契约。
 
 ## 1. Orca 是什么，不是什么
 
@@ -39,11 +40,11 @@ agent-relay 是另一层基础设施：
 | 维度 | agent-relay 现状（Phase 1 前） | Orca | 本次结论 |
 |---|---|---|---|
 | 工作单元 | 单条 `messages`；`tickets` 是只读投影 | Run + Task DAG | **适配**：Ticket 升级为 Run 的投影，Phase 2 加 DAG |
-| 任务依赖 | 无 | `delivery_gate='deps_waiting'` | **采纳**（Phase 2） |
+| 任务依赖 | 无 | `messages.delivery_gate='deps_waiting'` | **采纳**（Phase 2 ✅） |
 | 归属 | `tickets.assignee` + `ticket_assignments` 历史 | Dispatch 权威 + Assignment 代际 | **适配**：改派后按“最新活跃代际”鉴权 |
-| 失败处理 | 熔断按线程消息量/时间窗 | 连续失败 3 次 → `circuit_broken` | **采纳**（Phase 3） |
-| 委托深度 | 无显式上限 | 嵌套委托深度护栏 | **采纳**（Phase 3） |
-| 存活 | presence 在线/离线 + lease | `live/exited/unverifiable` | **采纳**（Phase 3） |
+| 失败处理 | 熔断按线程消息量/时间窗 | 连续失败 3 次 → `circuit_broken` | **采纳**（Phase 3 ✅） |
+| 委托深度 | 无显式上限 | 嵌套委托深度护栏 | **采纳**（Phase 3 ✅） |
+| 存活 | presence 在线/离线 + lease | `live/exited/unverifiable` | **采纳**（Phase 3 ✅） |
 | 人工决策 | `requires_approval` hold | Decision Gate + 租约暂停 | **适配**（Phase 4） |
 | 错误回执 | `{ok:false,error}` 文本 | 结构化 code/effects/retryable/next_steps | **采纳**（Phase 4） |
 | 推送 | `NotifyAll` 全局惊群 | 定向 relay 帧 | **采纳**（Phase 1，已实现） |
@@ -62,11 +63,11 @@ agent-relay 是另一层基础设施：
 
 | 机制 | 决定 | 阶段 | 关键设计 |
 |---|---|---|---|
-| `Run` + `Task DAG` | **采纳** | Phase 2 | 新增 `ticket_deps(ticket_id, depends_on)`；`tickets.delivery_gate` 取 `ready\|deps_waiting\|deps_blocked`；只有全部依赖 `done` 才进入投递视图。DAG 只做确定性判断，不引入 LLM。 |
-| `Dispatch` 归属权威 + `ticket_assignments` 代际围栏 | **采纳** | Phase 3 | 当前 `guard.go` 校验静态 `task.Recipient`：改派后旧 assignee 仍被当成“收件人”，新 assignee 反而没有权限。改为查“该 Ticket 最新活跃 Assignment 的 assignee”，并用 `assignment.id` 作为代际；旧代际的 status/result/permission 一律 409 `stale_assignment`。 |
-| 连续失败熔断 | **采纳** | Phase 3 | 每个 Ticket 记录 `consecutive_failures`；同一 assignee 连续 3 次 `status=failed`（或等价终态）→ Ticket 进入 `circuit_broken`，停止自动重派，要求人介入。成功/ready 清零。与现有线程级 fuse 并存：fuse 防消息风暴，circuit 防“同一件工作反复失败”。 |
-| 嵌套委托深度护栏 | **采纳** | Phase 3 | `tickets.delegation_depth` 从父 Ticket 继承 +1；超过 `max_delegation_depth`（默认 4）拒绝新 task，回执 `delegation_depth_exceeded`。避免 A→B→C→… 的无限转包。 |
-| 三态存活证据 | **采纳** | Phase 3 | `liveness ∈ live\|exited\|unverifiable`。`live` 需要 presence/心跳/lease 证据；`exited` 需要明确终态；`unverifiable` 表示“静默超时，证据不足”。**绝不因静默超时盲目重派**：`unverifiable` 只提醒人/暂停租约，不自动换人。 |
+| `Run` + `Task DAG` | **采纳** | Phase 2 ✅ | 新增 `runs` 与 `ticket_deps(ticket_id, depends_on_ticket_id, condition)`；`messages.delivery_gate` 取 `''\|deps_waiting\|deps_failed`，`tickets.deps_state` 取 `ready\|waiting_deps\|dep_failed`；只有依赖满足才进入投递视图。DAG 只做确定性判断，不引入 LLM。 |
+| `Dispatch` 归属权威 + `ticket_assignments` 代际围栏 | **采纳** | Phase 3 ✅ | 当前 `guard.go` 校验静态 `task.Recipient`：改派后旧 assignee 仍被当成“收件人”，新 assignee 反而没有权限。改为查“该 Ticket 最新活跃 Assignment 的 assignee”，并用 `attempt_no`/`fence_epoch` 作为代际（`id` 仍可校验）；旧代际的 status/result/permission 一律 409 `assignment_fenced`。 |
+| 连续失败熔断 | **采纳** | Phase 3 ✅ | 每个 Ticket 记录 `consecutive_failures`；同一 assignee 连续 3 次 `status=failed`（或等价终态）→ Ticket 进入 `circuit_broken`，停止自动重派，要求人介入。成功/ready 清零。与现有线程级 fuse 并存：fuse 防消息风暴，circuit 防“同一件工作反复失败”。 |
+| 嵌套委托深度护栏 | **采纳** | Phase 3 ✅ | `tickets.depth` 从父 Ticket 继承 +1；超过 `max_delegation_depth`（默认 4）拒绝新 task，回执 `delegation_depth_exceeded`。避免 A→B→C→… 的无限转包。 |
+| 三态存活证据 | **采纳** | Phase 3 ✅ | `liveness ∈ live\|exited\|unverifiable`。`live` 需要 presence/心跳/lease 证据；`exited` 需要明确终态；`unverifiable` 表示“静默超时，证据不足”。**绝不因静默超时盲目重派**：`unverifiable` 只提醒人/暂停租约，不自动换人。 |
 | `Decision Gate` + 租约暂停/顺延 | **适配** | Phase 4 | 把现有 `requires_approval` hold 升级为 Ticket 级 gate：待批/待决期间 Assignment lease 暂停计时；批准后顺延剩余租约；拒绝则结束 Assignment 并保留证据。 |
 | 结构化拒绝回执 + `next_action` | **采纳** | Phase 4 | 所有 4xx/409 返回 `{code, effects_applied, retryable, next_steps, data}`；`next_action` 是给 LLM 的下一步动作（如 `re_onboard`、`reassign`、`wait`、`escalate`）。保留现有 `error` 字段，旧客户端不受影响。 |
 | 安全幂等重放 | **采纳** | Phase 4 | 写请求带 `Idempotency-Key`；命中已提交结果时返回原结果并加 `X-Idempotency-Replay: 1`。重放只在“同 actor + 同 key + 同 body hash”时成立，避免把别人的请求重放成自己的。 |
@@ -96,8 +97,8 @@ agent-relay 是另一层基础设施：
 |---|---|---|
 | **Phase 0** | 本文 + ADR-0008（传输契约）+ ADR-0009（编排契约）+ ROADMAP §8 | ✅ 本分支 |
 | **Phase 1** | Relay 传输韧性：CloseCode/ControlEvent、`NotifyPeers`、`exclusive` 代际围栏、单帧写超时、优雅 Drain、预认证配额、`ScopeHead` 流、AdminHub、`relay-tail` 看门狗/抖动/控制帧、事务化 permission 写入、批量投影 | ✅ 本分支 |
-| **Phase 2** | Run + Task DAG：`ticket_deps`、`delivery_gate`、DAG 环检测、依赖完成后的投递唤醒；控制台 DAG 视图 | 计划 |
-| **Phase 3** | 归属与失败：Assignment 代际鉴权、`circuit_broken`、`max_delegation_depth`、三态 liveness、过期 lease 的“只提醒不重派” | 计划 |
+| **Phase 2** | Run + Task DAG：`runs`、`ticket_deps`、`messages.delivery_gate`、`tickets.deps_state`、DAG 环检测、依赖完成后的投递唤醒、Run/Ticket API | ✅ 本分支（控制台 DAG 视图留待 Phase 5） |
+| **Phase 3** | 归属与失败：Assignment `attempt_no`/`fence_epoch` 代际鉴权、`circuit_broken`、`max_delegation_depth`、三态 liveness、原子 claim/renew/abandon、过期 lease 的“只提醒不重派” | ✅ 本分支 |
 | **Phase 4** | 决策与回执：Ticket 级 Decision Gate、租约暂停/顺延、结构化拒绝回执 + `next_action`、`Idempotency-Key` 安全重放 | 计划 |
 | **Phase 5** | 运维收口：传输指标（fenced/write-timeout/replay）、fleet 灰度顺序、迁移与弃用策略、控制台可观测性 | 计划 |
 
@@ -133,8 +134,8 @@ agent-relay 是另一层基础设施：
 | 失败模式 | 对策 |
 |---|---|
 | DAG 环 | 建边时做环检测，拒绝并返回 `dag_cycle` |
-| 依赖 Ticket 被取消 | 下游 `deps_blocked`，不自动重派；人决定取消或改依赖 |
-| 改派后旧 assignee 继续发 status | 代际围栏：非最新活跃 Assignment → 409 `stale_assignment` |
+| 依赖 Ticket 被取消 | 下游 `dep_failed` / `person/dep_failed`，不自动重派；人决定取消或改依赖 |
+| 改派后旧 assignee 继续发 status | 代际围栏：非最新活跃 Assignment → 409 `assignment_fenced` |
 | 同一工作反复失败 | 连续 3 次 → `circuit_broken`；只有人/新 Assignment 能复位 |
 | 委托链无限套娃 | `max_delegation_depth` 硬上限；超限拒绝并提示升级给人 |
 | 执行者静默超时 | `unverifiable`：暂停租约、提醒人；**不自动重派** |
@@ -151,7 +152,7 @@ agent-relay 是另一层基础设施：
 - 编排契约：`docs/adr/0009-multi-agent-orchestration-and-fencing.md`
 - 路线图：`docs/ROADMAP.md` §8
 
-### 6.2 Phase 1（代码）
+### 6.2 Phase 1–3（代码）
 
 - 流契约与 Hub：`internal/stream/contract.go`、`internal/stream/stream.go`、
   `internal/stream/admin_hub.go`
@@ -167,6 +168,12 @@ agent-relay 是另一层基础设施：
   `internal/queue/queue.go`
 - 批量投影：`internal/store/assignments.go`、`subscriptions.go`、`policy.go`、
   `internal/work/projector.go`
+- Phase 2/3：`internal/store/runs.go`（Run/DAG）、`internal/store/tickets.go`
+  （failure/circuit/reopen/cancel）、`internal/store/assignments.go`
+  （claim/renew/abandon/lease pause）、`internal/work/dag.go`（reconcile/liveness/
+  run rollup）、`internal/gateway/runs.go`、`internal/gateway/tickets.go`
+  （claim/renew/abandon/reopen/deps）、`internal/guard/fencing_test.go`、
+  `internal/work/dag_test.go`、`internal/gateway/runs_tickets_test.go`
 - 测试：`internal/stream/stream_test.go`、`internal/gateway/admission_test.go`、
   `internal/gateway/stream_test.go`、`internal/queue/queue_test.go`、
   `internal/work/projector_test.go`、`cmd/relay-tail/main_test.go`
