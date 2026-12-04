@@ -2,12 +2,14 @@
 package queue
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/AlixWang/agent-relay/internal/auth"
 	"github.com/AlixWang/agent-relay/internal/guard"
+	"github.com/AlixWang/agent-relay/internal/stages"
 	"github.com/AlixWang/agent-relay/internal/store"
 )
 
@@ -28,6 +30,24 @@ type SendRequest struct {
 	Detail        string `json:"detail"`          // kind=permission_request
 	Decision      string `json:"decision"`        // kind=permission_decision: allow|deny
 	ExpiresInSecs int64  `json:"expires_in_secs"` // kind=permission_request
+	// Orchestration metadata (ADR-0009). depends_on accepts ticket ids;
+	// assignment_id/fence_epoch fence a handshake to one generation.
+	RunID         string  `json:"run_id"`
+	ParentTaskID  string  `json:"parent_task_id"`
+	DependsOn     []int64 `json:"depends_on"`
+	DepCondition  string  `json:"dep_condition"`
+	AssignmentID  int64   `json:"assignment_id"`
+	FenceEpoch    int64   `json:"fence_epoch"`
+	WorkspaceHint string  `json:"workspace_hint"`
+}
+
+// SendResult is the orchestration-aware result of one accepted send. The
+// legacy Send signature is kept for callers that only need seq/held/root.
+type SendResult struct {
+	Seq          int64
+	Held         bool
+	RootID       string
+	DeliveryGate string
 }
 
 // Service ties guard + store together.
@@ -93,15 +113,26 @@ func SetDefaultPermissionTTL(secs int64) {
 }
 
 // Send validates (guard first), inserts, and returns (seq, held, rootID).
+// It is the backward-compatible wrapper around SendWithMeta.
 func (s *Service) Send(req *SendRequest, now int64) (int64, bool, string, error) {
+	res, err := s.SendWithMeta(req, now)
+	if err != nil {
+		return 0, false, "", err
+	}
+	return res.Seq, res.Held, res.RootID, nil
+}
+
+// SendWithMeta is Send plus the DAG delivery gate, which the HTTP layer needs
+// to avoid waking a peer whose task is still waiting on dependencies.
+func (s *Service) SendWithMeta(req *SendRequest, now int64) (*SendResult, error) {
 	if !auth.ValidID(req.ID) {
-		return 0, false, "", &guard.Rejection{Code: "bad_message", Reason: "bad id"}
+		return nil, &guard.Rejection{Code: "bad_message", Reason: "bad id"}
 	}
 	if !auth.ValidTarget(req.To) {
-		return 0, false, "", &guard.Rejection{Code: "bad_message", Reason: "bad to"}
+		return nil, &guard.Rejection{Code: "bad_message", Reason: "bad to"}
 	}
 	if !auth.ValidID(req.From) {
-		return 0, false, "", &guard.Rejection{Code: "bad_message", Reason: "bad from"}
+		return nil, &guard.Rejection{Code: "bad_message", Reason: "bad from"}
 	}
 	// Deliver to the id the peer actually registered with. A sender typing
 	// "Alice" for the peer "alice" used to be stored verbatim and reached
@@ -110,7 +141,7 @@ func (s *Service) Send(req *SendRequest, now int64) (int64, bool, string, error)
 	if req.To != "*" && req.To != auth.OperatorID && req.To != auth.SystemID && !strings.HasPrefix(req.To, "grp_") {
 		p, n, err := s.st.FindPeerFold(req.To)
 		if err != nil {
-			return 0, false, "", err
+			return nil, err
 		}
 		switch n {
 		case 0:
@@ -119,7 +150,7 @@ func (s *Service) Send(req *SendRequest, now int64) (int64, bool, string, error)
 		case 1:
 			req.To = p.ID
 		default:
-			return 0, false, "", &guard.Rejection{Code: "ambiguous_recipient",
+			return nil, &guard.Rejection{Code: "ambiguous_recipient",
 				Reason: "more than one peer matches " + req.To + " ignoring case"}
 		}
 	}
@@ -142,11 +173,22 @@ func (s *Service) Send(req *SendRequest, now int64) (int64, bool, string, error)
 		Detail:           req.Detail,
 		Decision:         req.Decision,
 		ExpiresInSecs:    req.ExpiresInSecs,
+		RunID:            req.RunID,
+		ParentTaskID:     req.ParentTaskID,
+		DependsOn:        req.DependsOn,
+		DepCondition:     req.DepCondition,
+		AssignmentID:     req.AssignmentID,
+		FenceEpoch:       req.FenceEpoch,
+		WorkspaceHint:    req.WorkspaceHint,
 	}
 	verdict, err := s.guard.Check(env, now)
 	if err != nil {
-		return 0, false, "", err
+		return nil, err
 	}
+	// The guard may inherit run/parent/workspace from the parent ticket.
+	req.RunID = env.RunID
+	req.ParentTaskID = env.ParentTaskID
+	req.WorkspaceHint = env.WorkspaceHint
 	// Permission decisions take the CAS path (first decision wins).
 	if kind == "permission_decision" {
 		return s.sendDecision(req, verdict.RootID, now)
@@ -166,7 +208,7 @@ func (s *Service) Send(req *SendRequest, now int64) (int64, bool, string, error)
 	if verdict.Held {
 		approvalState = "pending"
 	}
-	seq, err := s.st.InsertMessage(&store.Message{
+	msg := &store.Message{
 		ID:               req.ID,
 		Sender:           req.From,
 		Recipient:        req.To,
@@ -183,25 +225,32 @@ func (s *Service) Send(req *SendRequest, now int64) (int64, bool, string, error)
 		Detail:           req.Detail,
 		Decision:         req.Decision,
 		ExpiresAt:        expiresAt,
-	})
-	if err != nil {
-		if strings.Contains(err.Error(), "UNIQUE") {
-			return 0, false, "", &guard.Rejection{Code: "duplicate_id", Reason: "sender already used id " + req.ID}
-		}
-		return 0, false, "", err
+		RunID:            req.RunID,
+		ParentTaskID:     req.ParentTaskID,
+		DependsOnJSON:    depsJSON(verdict.NormalizedDeps),
+		AssignmentID:     req.AssignmentID,
+		FenceEpoch:       req.FenceEpoch,
+		DeliveryGate:     verdict.DeliveryGate,
+		WorkspaceHint:    req.WorkspaceHint,
 	}
+	var seq int64
 	if kind == "permission_request" {
-		if err := s.st.CreatePermissionRequest(&store.PermissionRequest{
+		// Message + permission row in one transaction: a crash between the
+		// two used to leave a request the CAS could never decide.
+		seq, err = s.st.InsertMessageWithPermission(msg, &store.PermissionRequest{
 			RequestID: req.ID, Thread: verdict.RootID,
 			Requester: req.From, Approver: req.To, Status: "pending",
 			Op: req.Op, Target: req.Target, Detail: req.Detail,
 			CreatedAt: now, ExpiresAt: expiresAt,
-		}); err != nil {
-			// The message row is already in; a permission row failure is
-			// a server error, not a silent half-write — surface 500 via
-			// the generic path (no Rejection code).
-			return 0, false, "", fmt.Errorf("permission row: %w", err)
+		})
+	} else {
+		seq, err = s.st.InsertMessage(msg)
+	}
+	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return nil, &guard.Rejection{Code: "duplicate_id", Reason: "sender already used id " + req.ID}
 		}
+		return nil, err
 	}
 	s.guard.RecordHit(req.From, now)
 	auditAction := "message.sent"
@@ -215,25 +264,105 @@ func (s *Service) Send(req *SendRequest, now int64) (int64, bool, string, error)
 	}
 	_ = s.st.AppendAudit(req.From, auditAction,
 		fmt.Sprintf("seq=%d thread=%s to=%s held=%v status=%s", seq, verdict.RootID, req.To, verdict.Held, req.Status), now)
-	return seq, verdict.Held, verdict.RootID, nil
+	res := &SendResult{Seq: seq, Held: verdict.Held, RootID: verdict.RootID, DeliveryGate: verdict.DeliveryGate}
+	// Every direct task gets its ticket synchronously. Besides the DAG case
+	// this closes the race where a dependent task is sent before the
+	// projector has created its upstream ticket (bad_dependency), and makes
+	// parent/depth metadata available immediately.
+	if kind == "task" && isDirectTask(req.From, req.To) {
+		if err := s.ensureTaskTicket(req, verdict, seq, now); err != nil {
+			return nil, err
+		}
+	}
+	return res, nil
+}
+
+// isDirectTask mirrors the projector's ticket eligibility: broadcasts,
+// rooms and reserved identities are not single-assignee tickets.
+func isDirectTask(from, to string) bool {
+	if from == auth.SystemID || from == "" {
+		return false
+	}
+	switch to {
+	case "", "*", auth.OperatorID, auth.SystemID:
+		return false
+	}
+	return !strings.HasPrefix(to, "grp_")
+}
+
+func depsJSON(deps []int64) string {
+	if len(deps) == 0 {
+		return ""
+	}
+	b, _ := json.Marshal(deps)
+	return string(b)
+}
+
+// ensureTaskTicket creates the ticket/DAG/assignment synchronously for a task
+// that starts with dependencies. Doing this in the send path closes the race
+// where an upstream ticket finishes between message insert and the projector's
+// next pass; the projector's ensureTicket is idempotent and fills the rest.
+func (s *Service) ensureTaskTicket(req *SendRequest, verdict *guard.Verdict, seq, now int64) error {
+	stage := stages.Queued
+	depsState := "ready"
+	if verdict.DeliveryGate == "deps_waiting" {
+		stage = stages.WaitingDeps
+		depsState = "waiting_deps"
+	}
+	if verdict.Held {
+		// A held task still needs its DAG edges recorded now; the approval
+		// gate owns the stage until an operator resolves it.
+		stage = stages.PersonApproval
+	}
+	t := &store.Ticket{
+		ID: seq, ThreadRoot: verdict.RootID, Requester: req.From, Assignee: req.To,
+		State: "open", Stage: stage, CreatedAt: now, UpdatedAt: now, LastSeq: seq,
+		RunID: req.RunID, ParentTicketID: verdict.ParentTicketID, Depth: verdict.Depth,
+		DepsState: depsState, WorkspaceHint: req.WorkspaceHint,
+	}
+	if err := s.st.CreateTicket(t); err != nil {
+		return err
+	}
+	if err := s.st.SetMessageTicket(seq, seq); err != nil {
+		return err
+	}
+	if len(verdict.NormalizedDeps) > 0 {
+		deps := make([]store.TicketDep, 0, len(verdict.NormalizedDeps))
+		for _, id := range verdict.NormalizedDeps {
+			deps = append(deps, store.TicketDep{
+				TicketID: seq, DependsOnTicketID: id,
+				Condition: verdict.DepCondition, CreatedAt: now,
+			})
+		}
+		if err := s.st.AddTicketDeps(seq, deps); err != nil {
+			return err
+		}
+	}
+	if _, err := s.st.EnsureAssignment(store.AssignmentCommand{TicketID: seq, Assignee: req.To, Now: now}); err != nil {
+		return err
+	}
+	return s.st.SubscribeTicket(seq, verdict.RootID, "own", now)
 }
 
 // sendDecision runs the first-decision-wins CAS. A lost race, an expiry, or
 // an already-decided row returns won=false; the row is re-read so the
 // caller can answer idempotent replay (same value → 200) vs flip (409).
-func (s *Service) sendDecision(req *SendRequest, rootID string, now int64) (int64, bool, string, error) {
+func (s *Service) sendDecision(req *SendRequest, rootID string, now int64) (*SendResult, error) {
 	msg := &store.Message{
 		ID: req.ID, Sender: req.From, Recipient: req.To,
 		Kind: "permission_decision", InReplyTo: req.InReplyTo,
 		RootID: rootID, ApprovalState: "n/a",
 		Payload: req.Payload, CreatedAt: now, Decision: req.Decision,
+		RunID: req.RunID, ParentTaskID: req.ParentTaskID,
+		AssignmentID: req.AssignmentID, FenceEpoch: req.FenceEpoch,
+		WorkspaceHint: req.WorkspaceHint,
 	}
 	pr, err := s.st.GetPermissionRequest(req.InReplyTo)
 	if err != nil {
-		return 0, false, "", err
+		return nil, err
 	}
 	if pr == nil {
-		return 0, false, "", &guard.Rejection{Code: "bad_permission_ref", Reason: "unknown permission request"}
+		return nil, &guard.Rejection{Code: "bad_permission_ref", Reason: "unknown permission request"}
 	}
 	// Same value twice: idempotent replay of a won race returns the
 	// original decision seq. Matches on value (not message id) so a
@@ -242,20 +371,20 @@ func (s *Service) sendDecision(req *SendRequest, rootID string, now int64) (int6
 		if (pr.Status == "allowed") == (req.Decision == "allow") {
 			if won, err := s.st.GetBySenderID(pr.Approver, pr.DecisionID); err == nil && won != nil {
 				s.guard.RecordHit(req.From, now)
-				return won.Seq, false, rootID, nil
+				return &SendResult{Seq: won.Seq, RootID: rootID}, nil
 			}
 		}
-		return 0, false, "", &guard.Rejection{Code: "permission_already_decided", Reason: "request already decided"}
+		return nil, &guard.Rejection{Code: "permission_already_decided", Reason: "request already decided"}
 	}
 	if now >= pr.ExpiresAt {
-		return 0, false, "", &guard.Rejection{Code: "permission_expired", Reason: "request expired; the recipient must treat it as denied"}
+		return nil, &guard.Rejection{Code: "permission_expired", Reason: "request expired; the recipient must treat it as denied"}
 	}
 	won, err := s.st.DecidePermission(msg, req.InReplyTo, req.Decision, now)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
-			return 0, false, "", &guard.Rejection{Code: "duplicate_id", Reason: "sender already used id " + req.ID}
+			return nil, &guard.Rejection{Code: "duplicate_id", Reason: "sender already used id " + req.ID}
 		}
-		return 0, false, "", err
+		return nil, err
 	}
 	if !won {
 		// Lost the CAS race after passing the check: re-read and answer
@@ -264,20 +393,20 @@ func (s *Service) sendDecision(req *SendRequest, rootID string, now int64) (int6
 			if (pr2.Status == "allowed") == (req.Decision == "allow") {
 				if orig, err := s.st.GetBySenderID(pr2.Approver, pr2.DecisionID); err == nil && orig != nil {
 					s.guard.RecordHit(req.From, now)
-					return orig.Seq, false, rootID, nil
+					return &SendResult{Seq: orig.Seq, RootID: rootID}, nil
 				}
 			}
 		}
-		return 0, false, "", &guard.Rejection{Code: "permission_already_decided", Reason: "request already decided"}
+		return nil, &guard.Rejection{Code: "permission_already_decided", Reason: "request already decided"}
 	}
 	s.guard.RecordHit(req.From, now)
 	_ = s.st.AppendAudit(req.From, "permission.decided",
 		fmt.Sprintf("thread=%s request=%s decision=%s", rootID, req.InReplyTo, req.Decision), now)
 	decided, err := s.st.GetBySenderID(req.From, req.ID)
 	if err != nil || decided == nil {
-		return 0, false, "", fmt.Errorf("decision row missing after CAS win")
+		return nil, fmt.Errorf("decision row missing after CAS win")
 	}
-	return decided.Seq, false, rootID, nil
+	return &SendResult{Seq: decided.Seq, RootID: rootID}, nil
 }
 
 // Visible returns messages visible to peerID with seq > since (DESIGN §4.4).

@@ -161,9 +161,9 @@ same cursor files, same exit codes. Pick ONE.
   (direct+broadcast+room/approval/ack) stays in SQL and can never leak. Slow consumers are dropped
   (buffer 1 ping); reconnects replay from cursor — nothing lost.
 - **The keepalive comment is not a wake-up**: the ticker writes `: ping` and does *not* re-query. A
-  write path that stores a message without calling `notifyStream()` therefore stays invisible to
-  every SSE subscriber until its stream reconnects — which is exactly how v0.14.0 shipped a console
-  whose messages no assistant ever saw. Hence:
+  write path that stores a message without calling the wake helper (`notifyMessageTargets` /
+  `notifyPeers`) therefore stays invisible to every SSE subscriber until its stream reconnects —
+  which is exactly how v0.14.0 shipped a console whose messages no assistant ever saw. Hence:
 - Publish points (all of them): `POST /messages` 200-path (held 202 excluded), `POST /admin/messages`
   (§9.5, console sends), room roster notices (§6.8), and admin approve (held→visible). A regression
   test holds a stream open and requires an operator message to arrive mid-connection.
@@ -172,6 +172,14 @@ same cursor files, same exit codes. Pick ONE.
   Mid-stream token revoke / suspension drops the connection on next wake-up (reconnect → 401).
 - Long-lived streams need no `WriteTimeout` (server disables it; hub buffer caps slow clients).
   caddy passes SSE through with default config.
+- **ADR-0008 transport contract (Phase 1):** wake-ups are directed (`NotifyPeers`: recipient +
+  open-ticket subscribers; rooms wake their members; only `to=*` broadcasts). `exclusive=1` fences
+  older generations with `4409 SUPERSEDED`; `mode=scope_head` enforces per-scope FIFO via
+  `ScopeHead` and a per-connection `emitted` map; `stream_write_timeout_secs` bounds each frame
+  (`4408`); shutdown drains with `4503`; `event: control` frames carry the close reason.
+  `GET /admin/events/stream` is the operator-only `AdminHub` feed. `relay-tail` adds a read
+  watchdog, full-jitter reconnect and control-frame handling. Pre-auth admission is bounded per
+  source IP by `max_pre_auth_per_ip` / `max_pre_auth_fails_per_min` (only failures count).
 
 ### 4.5 Presence (`internal/presence`)
 
@@ -727,6 +735,7 @@ Admin (session cookie, separate from agent tokens):
 - **Global seq.** Every message gets a server-side autoincrement `seq`. Clock skew between assistants is irrelevant.
 - **Scope.** Every message carries a `scope`: `room:<grp>` when its root (or recipient) is a room alias, otherwise `thread:<root>` when it has a root id, otherwise `dm:<a>|<b>`. Control-plane events (`status`, `prompt_update`, `client_update`, `resources_update`) and informational `system` notices have **no scope**: they can neither pin a watermark nor block a queue.
 - **Scope-head delivery (FIFO by construction).** A receiver that omits `since` gets the scope-head view: for each `(peer, scope)` only the oldest deliverable message above the peer's read watermark, with ack rows used as an idempotency guard. The next one becomes visible when that one is acked. Ordering is therefore a property of the delivery query; receivers that still send `since` retain their local cursor for compatibility with older clients.
+- **DAG delivery gate (ADR-0009).** A task with `depends_on` starts with `messages.delivery_gate='deps_waiting'` and `tickets.deps_state='waiting_deps'`. Gated rows are excluded from `VisibleTo`, `ScopeHead`, `MessageVisibleTo` and the watermark frontier, so they cannot be delivered, acked or allowed to pin an unrelated scope. The projector flips the gate to `''` (unblocked) or `deps_failed` (upstream failed/cancelled); only then does the normal scope-head FIFO apply.
 - **Contiguous read watermark.** `peer_read_watermarks(scope, peer_id, seq)` records how far a peer has processed the **deliverable** sequence of one scope; read counts derive from the same frontier. A visible pending-approval message is a hole and **pins** the watermark until a human resolves it; messages outside the peer's visibility (join boundaries, private replies to someone else) do not enter that peer's sequence. Rejected messages are terminal and are skipped. `acks` rows remain an audit trail and idempotency record; they no longer define the delivery frontier or the console count.
 - **Read counts are computed server-side.** `/admin/messages` returns `read` and `total` per message, derived from watermarks and the same eligibility rule as delivery (`start_seq < seq`, sender excluded). The console renders them; it must not re-derive them from ack rows and a member list, which is how two views of one message came to disagree.
 - **Idempotent send.** `UNIQUE(sender, id)`: resending the same task body is a safe retry that returns `409` without duplicating.

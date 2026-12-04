@@ -1,11 +1,13 @@
 package queue
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	"github.com/AlixWang/agent-relay/internal/guard"
 	"github.com/AlixWang/agent-relay/internal/store"
+	"github.com/AlixWang/agent-relay/internal/work"
 )
 
 func openTestStore(t *testing.T) store.Store {
@@ -248,5 +250,103 @@ func TestRecipientCaseFoldsToRegisteredID(t *testing.T) {
 
 	if _, _, _, err := q.Send(&SendRequest{ID: "t3", To: "nobody", From: "muse-a", Payload: "for later"}, now); err != nil {
 		t.Fatalf("unregistered recipient must still be accepted: %v", err)
+	}
+}
+
+// A permission_request is one atomic unit: the message and its decision row
+// must both exist, and a duplicate id must not leave an orphan request row.
+func TestPermissionRequestIsAtomic(t *testing.T) {
+	st := openTestStore(t)
+	mustPeer(t, st, "muse-a")
+	mustPeer(t, st, "muse-b")
+	q := testSvc(st)
+	now := time.Now().Unix()
+	if _, _, _, err := q.Send(&SendRequest{ID: "t1", To: "muse-b", From: "muse-a",
+		Payload: "atomic permission test task with enough distinct wording xxxx"}, now); err != nil {
+		t.Fatalf("task: %v", err)
+	}
+	seq, _, _, err := q.Send(&SendRequest{ID: "pr-atomic", To: "muse-a", From: "muse-b", Kind: "permission_request",
+		InReplyTo: "t1", Op: "shell.exec", Target: "/tmp/x", Detail: "list it",
+		Payload: "B needs approval to run the listing command for this step xxxxx"}, now)
+	if err != nil || seq == 0 {
+		t.Fatalf("permission request: %v seq=%d", err, seq)
+	}
+	pr, err := st.GetPermissionRequest("pr-atomic")
+	if err != nil || pr == nil || pr.Status != "pending" {
+		t.Fatalf("permission row: %+v %v", pr, err)
+	}
+
+	// Duplicate message id with a *different* permission request id: the
+	// transaction must roll the permission row back.
+	_, err = st.InsertMessageWithPermission(&store.Message{
+		ID: "pr-atomic", Sender: "muse-b", Recipient: "muse-a", Kind: "permission_request",
+		RootID: "muse-a/t1", ApprovalState: "n/a", Payload: "dup", CreatedAt: now,
+	}, &store.PermissionRequest{
+		RequestID: "pr-orphan", Thread: "muse-a/t1", Requester: "muse-b",
+		Approver: "muse-a", Status: "pending", CreatedAt: now, ExpiresAt: now + 600,
+	})
+	if err == nil {
+		t.Fatal("duplicate message id accepted")
+	}
+	if orphan, _ := st.GetPermissionRequest("pr-orphan"); orphan != nil {
+		t.Fatalf("permission row survived rollback: %+v", orphan)
+	}
+
+	// The queue maps the same failure to duplicate_id.
+	if _, _, _, err := q.Send(&SendRequest{ID: "pr-atomic", To: "muse-a", From: "muse-b", Kind: "permission_request",
+		InReplyTo: "t1", Op: "shell.exec", Target: "/tmp/y", Detail: "again",
+		Payload: "B re-sends the same request id after a retry in detail xxxxx"}, now); err == nil {
+		t.Fatal("expected duplicate_id")
+	} else if r, ok := err.(*guard.Rejection); !ok || r.Code != "duplicate_id" {
+		t.Fatalf("wrong code: %v", err)
+	}
+}
+
+// A held task still needs its DAG edges recorded synchronously, including a
+// non-default dep_condition. Otherwise Rebuild falls back to "succeeded".
+func TestHeldTaskRecordsSettledDependency(t *testing.T) {
+	st := openTestStore(t)
+	mustPeer(t, st, "muse-a")
+	mustPeer(t, st, "muse-b")
+	now := time.Now().Unix()
+	up, err := st.InsertMessage(&store.Message{ID: "up", Sender: "muse-a", Recipient: "muse-b",
+		Kind: "task", RootID: "muse-a/up", Payload: "upstream task with real content", CreatedAt: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateTicket(&store.Ticket{ID: up, ThreadRoot: "muse-a/up", Requester: "muse-a",
+		Assignee: "muse-b", State: "open", Stage: "working", CreatedAt: now, UpdatedAt: now, LastSeq: up}); err != nil {
+		t.Fatal(err)
+	}
+	q := testSvc(st)
+	res, err := q.SendWithMeta(&SendRequest{ID: "held-dep", To: "muse-b", From: "muse-a",
+		Kind: "task", RequiresApproval: true, DependsOn: []int64{up}, DepCondition: "settled",
+		Payload: "held downstream task with a settled dependency"}, now)
+	if err != nil {
+		t.Fatalf("send held: %v", err)
+	}
+	if !res.Held || res.DeliveryGate != "deps_waiting" {
+		t.Fatalf("result: %+v", res)
+	}
+	deps, err := st.TicketDeps(res.Seq)
+	if err != nil || len(deps) != 1 || deps[0].Condition != "settled" {
+		t.Fatalf("deps before rebuild: %+v %v", deps, err)
+	}
+	tk, _ := st.GetTicket(res.Seq)
+	if tk == nil || tk.Stage != "person/approval" || tk.DepsState != "waiting_deps" {
+		t.Fatalf("held ticket: %+v", tk)
+	}
+	w := work.New(st, 300)
+	w.SetPolicyVersion("test")
+	if err := w.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	deps, err = st.TicketDeps(res.Seq)
+	if err != nil || len(deps) != 1 || deps[0].Condition != "settled" {
+		t.Fatalf("deps after rebuild: %+v %v", deps, err)
+	}
+	tk, _ = st.GetTicket(res.Seq)
+	if tk == nil || tk.Stage != "person/approval" || tk.DepsState != "waiting_deps" {
+		t.Fatalf("held ticket after rebuild: %+v", tk)
 	}
 }

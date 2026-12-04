@@ -142,12 +142,42 @@ export async function refreshSystem() {
         <dt>${icon('activity', 'xs')} 发送限流速率</dt><dd>${g.rate_per_minute} 次 / 分钟</dd>
         <dt>${icon('radio', 'xs')} 在线判定超时</dt><dd>${p.online_timeout_secs} 秒</dd>
         <dt>${icon('shield', 'xs')} 冒烟验证超时</dt><dd>${p.verify_timeout_secs} 秒</dd>
+        <dt>${icon('command', 'xs')} 编排上限</dt><dd>depth ${esc(c.max_delegation_depth ?? g.max_delegation_depth ?? '-')} · failures ${esc(c.max_dispatch_failures ?? g.max_dispatch_failures ?? '-')} · DAG ${esc(c.max_dag_nodes ?? g.max_dag_nodes ?? '-')}/${esc(c.max_dag_edges ?? g.max_dag_edges ?? '-')}</dd>
+        <dt>${icon('activity', 'xs')} SSE 写超时</dt><dd>${esc(c.stream_write_timeout_secs ?? '-')} 秒</dd>
+        <dt>${icon('lock', 'xs')} 预认证配额</dt><dd>${esc(c.max_pre_auth_per_ip ?? '-')} 并发 / ${esc(c.max_pre_auth_fails_per_min ?? '-')} 失败/分钟</dd>
         ${museRows}
       `;
     }
   } catch (err) {
     const sysPolicy = $('sysPolicy');
     if (sysPolicy) sysPolicy.innerHTML = `<p class="muted xs">配置读取失败：${esc(err.message)}</p>`;
+  }
+
+  // 2b. Transport + orchestration health
+  try {
+    const h = await api('/admin/health');
+    const stream = h.stream || {};
+    const orch = h.orchestration || {};
+    const idem = h.idempotency || {};
+    const receipts = h.receipts || {};
+    const byCode = Object.entries(receipts.by_code || {})
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 8)
+      .map(([k, v]) => `${esc(k)}=${esc(v)}`)
+      .join(' · ') || '—';
+    const health = $('sysHealth');
+    if (health) {
+      health.innerHTML = `
+        <dt>${icon('radio', 'xs')} SSE 流</dt><dd>${esc(stream.active_streams ?? 0)} 条 · ${esc(stream.connected_peers ?? 0)} 个 peer · fenced ${esc(stream.fenced_total ?? 0)} · write-timeout ${esc(stream.write_timeouts_total ?? 0)}${stream.draining ? ' · <span class="badge warn xs">draining</span>' : ''}</dd>
+        <dt>${icon('lock', 'xs')} 预认证拒绝</dt><dd>${esc(stream.pre_auth_rejected_total ?? 0)} 次</dd>
+        <dt>${icon('command', 'xs')} Run / DAG</dt><dd>active ${esc(orch.active_runs ?? 0)} · waiting_deps ${esc(orch.waiting_deps_tickets ?? 0)} · circuit ${esc(orch.circuit_broken_tickets ?? 0)} · decision_gate ${esc(orch.pending_decision_gates ?? 0)}</dd>
+        <dt>${icon('copy', 'xs')} 幂等重放</dt><dd>replays ${esc(idem.replays_total ?? 0)} · conflicts ${esc(idem.conflicts_total ?? 0)} · stored ${esc(idem.stored_keys ?? 0)}</dd>
+        <dt>${icon('alert', 'xs')} 结构化拒绝</dt><dd>${esc(receipts.rejections_total ?? 0)} 次 · ${byCode}</dd>
+      `;
+    }
+  } catch (err) {
+    const health = $('sysHealth');
+    if (health) health.innerHTML = `<dt>健康读取失败</dt><dd>${esc(err.message)}</dd>`;
   }
 
   // 3. Update Status

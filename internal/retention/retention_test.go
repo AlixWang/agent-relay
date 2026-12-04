@@ -652,3 +652,27 @@ func TestPeerPrunerHookPerformsAndReportsPrune(t *testing.T) {
 		t.Fatal("fresh peer was pruned")
 	}
 }
+
+func TestPrunesIdempotencyKeys(t *testing.T) {
+	st := openTest(t)
+	now := int64(100 * 86400)
+	old := now - 2*86400
+	if err := st.PutIdempotencyKey(&store.IdempotencyRecord{Actor: "alice", Key: "old",
+		BodyHash: "h", StatusCode: 200, Response: `{"ok":true}`, CreatedAt: old}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutIdempotencyKey(&store.IdempotencyRecord{Actor: "alice", Key: "fresh",
+		BodyHash: "h", StatusCode: 200, Response: `{"ok":true}`, CreatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := New(st, Policy{MessageTTLDays: 1}).RunOnce(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats["idempotency_keys_pruned"] != 1 {
+		t.Fatalf("pruned = %v, want 1 (%v)", stats["idempotency_keys_pruned"], stats)
+	}
+	if n, err := st.CountIdempotencyKeys(); err != nil || n != 1 {
+		t.Fatalf("remaining keys = %d err=%v", n, err)
+	}
+}

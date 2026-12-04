@@ -11,17 +11,20 @@ import "strings"
 // Stage names in attention-first order. The rank of a stage is its index,
 // so adding a stage means inserting it at the right place exactly once.
 const (
-	PersonApproval = "person/approval"
-	PersonAnswer   = "person/answer"
-	PersonReview   = "person/review"
-	PersonBlocked  = "person/blocked"
-	PersonFailed   = "person/failed"
-	PersonOffline  = "person/offline"
-	Working        = "working"
-	Idle           = "idle"
-	Queued         = "queued"
-	Done           = "done"
-	Cancelled      = "cancelled"
+	PersonApproval      = "person/approval"
+	PersonAnswer        = "person/answer"
+	PersonReview        = "person/review"
+	PersonBlocked       = "person/blocked"
+	PersonDepFailed     = "person/dep_failed"
+	PersonCircuitBroken = "person/circuit_broken"
+	PersonFailed        = "person/failed"
+	PersonOffline       = "person/offline"
+	Working             = "working"
+	Idle                = "idle"
+	Queued              = "queued"
+	WaitingDeps         = "waiting_deps"
+	Done                = "done"
+	Cancelled           = "cancelled"
 )
 
 // All is the canonical order used by ListTickets and sortViews.
@@ -30,11 +33,14 @@ var All = []string{
 	PersonAnswer,
 	PersonReview,
 	PersonBlocked,
+	PersonDepFailed,
+	PersonCircuitBroken,
 	PersonFailed,
 	PersonOffline,
 	Working,
 	Idle,
 	Queued,
+	WaitingDeps,
 	Done,
 	Cancelled,
 }
@@ -67,6 +73,12 @@ func Effective(stored string, assigneeLastSeen, now, onlineSecs int64, leaseExpi
 	}
 	online = assigneeLastSeen != 0 && now-assigneeLastSeen <= onlineSecs
 	stage = stored
+	// A DAG-gated ticket has no executor yet by design. Presence/lease
+	// overlays must never turn it into "person/offline": waiting on
+	// dependencies is not the same as waiting on a person.
+	if stage == WaitingDeps {
+		return stage, false, online
+	}
 	if (stage == Queued || stage == Working) && !online {
 		stage = PersonOffline
 	}

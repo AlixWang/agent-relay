@@ -3,6 +3,7 @@ package work
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/AlixWang/agent-relay/internal/store"
 )
@@ -230,5 +231,96 @@ func TestProjectorAttentionIncludesOffline(t *testing.T) {
 	counts, err := s.Counts()
 	if err != nil || counts.Open != 1 || counts.Attention != 1 {
 		t.Fatalf("counts=%+v err=%v", counts, err)
+	}
+}
+
+// Notify() is the event-driven path: a new message must become a work item in
+// well under the 2s fallback tick.
+func TestNotifyDrivesProjectionImmediately(t *testing.T) {
+	st, s := workFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := s.Rebuild(ctx); err != nil {
+		t.Fatal(err)
+	}
+	go s.loop(ctx)
+
+	insert(t, st, &store.Message{ID: "n1", Sender: "a", Recipient: "b", Kind: "task",
+		RootID: "a/n1", Payload: "notify test task with real content", CreatedAt: 1000})
+	s.Notify()
+
+	deadline := time.Now().Add(900 * time.Millisecond)
+	for {
+		items, _, err := s.List(store.TicketFilter{}, 10, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(items) == 1 {
+			if items[0].Stage != "queued" {
+				t.Fatalf("stage = %s", items[0].Stage)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Notify did not project within 900ms (2s ticker would be slower): %+v", items)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// decorate() uses three batched queries; the result must be identical to the
+// per-ticket view (assignments, subscriptions, mandate) for every ticket.
+func TestDecorateBatchLoadsAllRelations(t *testing.T) {
+	st, s := workFixture(t)
+	for i := 1; i <= 3; i++ {
+		insert(t, st, &store.Message{
+			ID: "t" + string(rune('0'+i)), Sender: "a", Recipient: "b", Kind: "task",
+			RootID: "a/t" + string(rune('0'+i)), Payload: "batched decorate task with real content",
+			CreatedAt: 1000,
+		})
+	}
+	if err := s.Rebuild(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	items, _, err := s.List(store.TicketFilter{}, 10, 0)
+	if err != nil || len(items) != 3 {
+		t.Fatalf("list: %d %v", len(items), err)
+	}
+	ids := make([]int64, 0, len(items))
+	for _, v := range items {
+		if v.Assignment == nil || len(v.Assignments) == 0 {
+			t.Fatalf("ticket %d missing assignment: %+v", v.ID, v)
+		}
+		if len(v.Subscriptions) != 1 || v.Subscriptions[0].Mode != "own" {
+			t.Fatalf("ticket %d subscriptions: %+v", v.ID, v.Subscriptions)
+		}
+		if v.Mandate == nil {
+			t.Fatalf("ticket %d missing mandate", v.ID)
+		}
+		ids = append(ids, v.ID)
+	}
+	assignments, err := st.ListAssignmentsByTickets(ids)
+	if err != nil || len(assignments) != 3 {
+		t.Fatalf("batch assignments: %d %v", len(assignments), err)
+	}
+	subs, err := st.ListSubscriptionsByTickets(ids)
+	if err != nil || len(subs) != 3 {
+		t.Fatalf("batch subscriptions: %d %v", len(subs), err)
+	}
+	mandates, err := st.ListMandatesByTickets(ids)
+	if err != nil || len(mandates) != 3 {
+		t.Fatalf("batch mandates: %d %v", len(mandates), err)
+	}
+	// Empty and duplicate input are safe and do not double-count.
+	if m, err := st.ListMandatesByTickets(nil); err != nil || len(m) != 0 {
+		t.Fatalf("empty batch: %d %v", len(m), err)
+	}
+	dup, err := st.ListAssignmentsByTickets([]int64{ids[0], ids[0]})
+	if err != nil || len(dup[ids[0]]) == 0 {
+		t.Fatalf("duplicate ids: %d %v", len(dup[ids[0]]), err)
+	}
+	assignees, err := st.SubscribedAssigneesByThread("a/t1")
+	if err != nil || len(assignees) != 1 || assignees[0] != "b" {
+		t.Fatalf("subscribed assignees: %+v %v", assignees, err)
 	}
 }

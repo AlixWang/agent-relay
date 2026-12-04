@@ -16,6 +16,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math/rand"
 	"net"
 	"net/http"
 	"net/url"
@@ -29,6 +30,14 @@ import (
 var (
 	transport = flag.String("transport", "poll", "receiver transport: poll or sse")
 	pollSecs  = flag.Int("interval", 5, "poll interval seconds (poll mode)")
+
+	// SSE transport knobs (ADR-0008). All defaults preserve the pre-ADR
+	// behaviour: cursor delivery, exclusive single-live receiver, 60s read
+	// watchdog, and a superseded receiver that waits instead of exiting.
+	streamMode       = flag.String("mode", "cursor", "SSE delivery mode: cursor or scope_head")
+	streamExclusive  = flag.Bool("exclusive", true, "hold an exclusive stream (fences older generations)")
+	readTimeoutSecs  = flag.Int("read-timeout", 60, "SSE read watchdog seconds; 0 disables")
+	exitOnSuperseded = flag.Bool("exit-on-superseded", false, "exit (code 3) when a newer receiver supersedes this stream")
 )
 
 // clientVersion is the receiver build tag (§8.9), baked at release time:
@@ -64,6 +73,13 @@ type cfg struct {
 	// resources_update wake until the worker confirms by moving it over.
 	resourcesRevPath    string
 	resourcesStagedPath string
+
+	// SSE delivery contract (ADR-0008). Kept on cfg so tests can build a
+	// receiver without touching package-level flags.
+	mode             string
+	exclusive        bool
+	readTimeout      time.Duration
+	exitOnSuperseded bool
 }
 
 func main() {
@@ -109,6 +125,13 @@ func loadCfg() (*cfg, error) {
 	if token == "" {
 		return nil, fmt.Errorf("no token at %s/.token", base)
 	}
+	if *streamMode != "cursor" && *streamMode != "scope_head" {
+		return nil, fmt.Errorf("bad --mode %q (cursor|scope_head)", *streamMode)
+	}
+	rt := time.Duration(*readTimeoutSecs) * time.Second
+	if rt < 0 {
+		rt = 0
+	}
 	tr := &http.Transport{}
 	tr.Proxy = proxyForRelay(relay, os.Getenv("HTTPS_PROXY"))
 	return &cfg{
@@ -123,6 +146,11 @@ func loadCfg() (*cfg, error) {
 
 		resourcesRevPath:    filepath.Join(base, ".resources_rev"),
 		resourcesStagedPath: filepath.Join(base, ".resources_rev.staged"),
+
+		mode:             *streamMode,
+		exclusive:        *streamExclusive,
+		readTimeout:      rt,
+		exitOnSuperseded: *exitOnSuperseded,
 	}, nil
 }
 
@@ -468,6 +496,32 @@ func (c *cfg) runPoll() int {
 
 // ---- sse mode: held stream, incremental parse ----
 
+// controlEvent mirrors internal/stream.ControlEvent on the wire. relay-tail is
+// deliberately standard-library-only (no internal/ imports), so the struct is
+// duplicated here and the JSON tags are the contract.
+type controlEvent struct {
+	Type       string `json:"type"`
+	Code       int    `json:"code"`
+	Reason     string `json:"reason"`
+	RetryMs    int    `json:"retry_ms"`
+	NudgeKind  string `json:"nudge_kind"`
+	Generation int64  `json:"generation"`
+}
+
+// streamOutcome is the structured result of one held connection. status is the
+// HTTP status (200 clean/delivered, 0 network, -1 local failure); closeCode is
+// the server's control-frame reason when it sent one.
+type streamOutcome struct {
+	status    int
+	closeCode int
+	reason    string
+	retryMs   int
+}
+
+// runSSE holds the stream and reconnects with full-jitter backoff. Close
+// frames are authoritative: 4401/4426 mean "re-onboard", 4409 means another
+// receiver took over, 4503 means the server is draining, 4408/4429 mean
+// "reconnect with jitter".
 func (c *cfg) runSSE() int {
 	backoff := time.Second
 	go c.heartbeatLoop()
@@ -479,10 +533,42 @@ func (c *cfg) runSSE() int {
 			// the stream: same wake line the shell heartbeat used to emit.
 			emitWake(nil, promptEvent, clientEvent, resourcesEvent)
 		}
-		code := c.holdStream(since)
-		switch code {
+		out := c.holdStream(since)
+		if out.closeCode != 0 {
+			switch out.closeCode {
+			case 4401, 4426:
+				fmt.Fprintf(os.Stderr, "relay-tail: %d %s — token revoked or protocol outdated; ask your human to re-onboard\n", out.closeCode, out.reason)
+				return 2
+			case 4409:
+				if c.exitOnSuperseded {
+					fmt.Fprintf(os.Stderr, "relay-tail: stream superseded by a newer receiver; exiting\n")
+					return 3
+				}
+				wait := jitterDuration(30 * time.Second)
+				fmt.Fprintf(os.Stderr, "relay-tail: stream superseded; backing off %s\n", wait.Round(time.Millisecond))
+				time.Sleep(wait)
+				continue
+			case 4503:
+				base := time.Duration(out.retryMs) * time.Millisecond
+				if base <= 0 {
+					base = 2 * time.Second
+				}
+				time.Sleep(jitterDuration(base))
+				continue
+			case 4408, 4429:
+				wait := jitterDuration(backoff)
+				fmt.Fprintf(os.Stderr, "relay-tail: stream closed (%d %s); reconnecting in %s\n", out.closeCode, out.reason, wait.Round(time.Millisecond))
+				time.Sleep(wait)
+				backoff *= 2
+				if backoff > time.Minute {
+					backoff = time.Minute
+				}
+				continue
+			}
+		}
+		switch out.status {
 		case 401, 426:
-			fmt.Fprintf(os.Stderr, "relay-tail: %d — token revoked or protocol outdated; ask your human to re-onboard\n", code)
+			fmt.Fprintf(os.Stderr, "relay-tail: %d — token revoked or protocol outdated; ask your human to re-onboard\n", out.status)
 			return 2
 		case 429:
 			time.Sleep(30 * time.Second)
@@ -491,7 +577,7 @@ func (c *cfg) runSSE() int {
 			// Delivered frames reset backoff; silent drops back off.
 			backoff = time.Second
 		default:
-			time.Sleep(backoff)
+			time.Sleep(jitterDuration(backoff))
 			backoff *= 2
 			if backoff > time.Minute {
 				backoff = time.Minute
@@ -509,13 +595,33 @@ func (c *cfg) heartbeatLoop() {
 	}
 }
 
-// holdStream holds GET /messages/stream open and parses frames
-// incrementally: every data frame emits a wake line immediately and every
-// id line advances the persisted cursor. Returns the terminal HTTP status
-// (200 clean/delivered, 401/426 auth, 429 capped, 0 network).
-func (c *cfg) holdStream(since int64) int {
-	req, _ := http.NewRequest("GET",
-		fmt.Sprintf("%s/messages/stream?for=%s&since=%d", c.relay, c.ident, since), nil)
+// streamURL builds the held-stream URL. Default (cursor, non-exclusive)
+// stays byte-compatible with the old client; scope_head/exclusive are added
+// only when configured, and an old server simply ignores unknown parameters.
+func (c *cfg) streamURL(since int64) string {
+	u, err := url.Parse(c.relay + "/messages/stream")
+	if err != nil {
+		return c.relay + "/messages/stream"
+	}
+	q := u.Query()
+	q.Set("for", c.ident)
+	q.Set("since", strconv.FormatInt(since, 10))
+	if c.mode != "" && c.mode != "cursor" {
+		q.Set("mode", c.mode)
+	}
+	if c.exclusive {
+		q.Set("exclusive", "1")
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+// holdStream holds GET /messages/stream open and parses frames incrementally.
+// Every message frame emits a wake line immediately and every id line advances
+// the persisted cursor. A control frame either nudges a heartbeat (nudge) or
+// ends the connection with a structured close reason.
+func (c *cfg) holdStream(since int64) streamOutcome {
+	req, _ := http.NewRequest("GET", c.streamURL(since), nil)
 	c.auth(req)
 	// No client timeout: the server pings every ~keepalive; idle TCP stays
 	// alive through proxies. A separate client without Timeout.
@@ -523,21 +629,53 @@ func (c *cfg) holdStream(since int64) int {
 	cl.Timeout = 0
 	resp, err := cl.Do(req)
 	if err != nil {
-		return 0
+		return streamOutcome{status: 0}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		_, _ = io.Copy(io.Discard, resp.Body)
-		return resp.StatusCode
+		return streamOutcome{status: resp.StatusCode}
+	}
+	// Keepalive read watchdog (ADR-0008): a server that stops sending —
+	// including its `: ping` — must not leave this process blocked forever.
+	// Any scanned line, comments included, resets the timer.
+	var watchdog *time.Timer
+	if c.readTimeout > 0 {
+		watchdog = time.AfterFunc(c.readTimeout, func() { _ = resp.Body.Close() })
+		defer watchdog.Stop()
 	}
 	delivered := false
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 1024*1024), 1024*1024)
 	var datas []string
+	var eventName string
 	var pending int64 // seq from the last id line, not yet persisted
-	flush := func() bool {
+	endFrame := func() (streamOutcome, bool) {
+		if eventName == "control" {
+			for _, d := range datas {
+				var ev controlEvent
+				if json.Unmarshal([]byte(d), &ev) != nil {
+					continue
+				}
+				switch ev.Type {
+				case "nudge":
+					// Resource/manifest change: run the heartbeat now so a
+					// prompt/client/resources update is not delayed a minute.
+					if pe, ce, re := c.heartbeatOnce(); pe != "" || ce != "" || re != "" {
+						emitWake(nil, pe, ce, re)
+					}
+					delivered = true
+				case "close":
+					return streamOutcome{status: 200, closeCode: ev.Code, reason: ev.Reason, retryMs: ev.RetryMs}, true
+				}
+			}
+			datas = datas[:0]
+			eventName = ""
+			return streamOutcome{}, false
+		}
 		if len(datas) == 0 {
-			return true
+			eventName = ""
+			return streamOutcome{}, false
 		}
 		var tasks []map[string]any
 		for _, d := range datas {
@@ -547,13 +685,14 @@ func (c *cfg) holdStream(since int64) int {
 			// silently swallowed.
 			if err := json.Unmarshal([]byte(d), &one); err != nil {
 				fmt.Fprintf(os.Stderr, "relay-tail: unparseable frame: %v (%d bytes)\n", err, len(d))
-				return false
+				return streamOutcome{status: -1}, true
 			}
 			tasks = append(tasks, one)
 		}
 		datas = datas[:0]
+		eventName = ""
 		if !emitWake(tasks, "") {
-			return false
+			return streamOutcome{status: -1}, true
 		}
 		delivered = true
 		// Persist only after the line actually left the process.
@@ -561,11 +700,16 @@ func (c *cfg) holdStream(since int64) int {
 			c.writeSeq(pending)
 			pending = 0
 		}
-		return true
+		return streamOutcome{}, false
 	}
 	for sc.Scan() {
+		if watchdog != nil {
+			watchdog.Reset(c.readTimeout)
+		}
 		line := sc.Text()
 		switch {
+		case strings.HasPrefix(line, "event: "):
+			eventName = strings.TrimSpace(strings.TrimPrefix(line, "event: "))
 		case strings.HasPrefix(line, "id: "):
 			if id := strings.TrimSpace(strings.TrimPrefix(line, "id: ")); isDigits(id) {
 				if n, err := strconv.ParseInt(id, 10, 64); err == nil {
@@ -575,20 +719,31 @@ func (c *cfg) holdStream(since int64) int {
 		case strings.HasPrefix(line, "data: "):
 			datas = append(datas, strings.TrimPrefix(line, "data: "))
 		case line == "":
-			if !flush() { // blank line = end of frame: emit NOW
-				return -1
+			if out, stop := endFrame(); stop {
+				return out
 			}
 		}
 	}
 	// A stream can end on a data line with no trailing blank line. Dropping
 	// that buffered frame lost the last message of every truncated stream.
-	if !flush() {
-		return -1
+	if out, stop := endFrame(); stop {
+		return out
 	}
 	if !delivered {
-		return -1 // silent disconnect: caller backs off
+		return streamOutcome{status: -1} // silent disconnect: caller backs off
 	}
-	return 200
+	return streamOutcome{status: 200}
+}
+
+// jitterDuration returns a full-jitter delay in [0.5*base, 1.5*base]. Without
+// it, every receiver in a fleet reconnects at the same instant after a relay
+// restart (thundering herd).
+func jitterDuration(base time.Duration) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	half := base / 2
+	return half + time.Duration(rand.Int63n(int64(base)+1))
 }
 
 func isDigits(s string) bool {

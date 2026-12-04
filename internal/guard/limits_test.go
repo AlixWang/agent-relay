@@ -19,11 +19,17 @@ func TestLimitsFromConfigCarriesEveryKnob(t *testing.T) {
 		ProgressThrottleSecs: 55,
 		RoomFuseMaxMessages:  66,
 		RoomFuseWindowSecs:   77,
+		MaxDelegationDepth:   3,
+		MaxDispatchFailures:  4,
+		MaxDAGNodes:          88,
+		MaxDAGEdges:          99,
 	}
 	l := LimitsFromConfig(cfg)
 	if l.FuseMaxMessages != 11 || l.FuseMaxAgeSecs != 22 || l.RatePerMinute != 33 ||
 		l.MaxOpenPermissions != 44 || l.ProgressThrottleSecs != 55 ||
-		l.RoomFuseMaxMessages != 66 || l.RoomFuseWindowSecs != 77 {
+		l.RoomFuseMaxMessages != 66 || l.RoomFuseWindowSecs != 77 ||
+		l.MaxDelegationDepth != 3 || l.MaxDispatchFailures != 4 ||
+		l.MaxDAGNodes != 88 || l.MaxDAGEdges != 99 {
 		t.Fatalf("limits did not carry every knob: %+v", l)
 	}
 	if got := LimitsFromConfig(nil); got != (Limits{}) {
@@ -33,5 +39,9 @@ func TestLimitsFromConfigCarriesEveryKnob(t *testing.T) {
 	d := LimitsFromConfig(config.Default())
 	if d.RoomFuseMaxMessages <= 0 || d.RoomFuseWindowSecs <= 0 {
 		t.Fatalf("room caps missing from defaults: %+v", d)
+	}
+	if d.MaxDelegationDepth <= 0 || d.MaxDispatchFailures <= 0 ||
+		d.MaxDAGNodes <= 0 || d.MaxDAGEdges <= 0 {
+		t.Fatalf("orchestration bounds missing from defaults: %+v", d)
 	}
 }

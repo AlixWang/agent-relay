@@ -124,6 +124,8 @@ func main() {
 	_ = st.UpsertPolicyVersion(g.PolicyVersion(), g.PolicyRules(), time.Now().Unix())
 	workSvc.SetPolicyVersion(g.PolicyVersion())
 	workSvc.SetTicketTTLDays(cfg.MessageTTLDays)
+	workSvc.SetMaxDispatchFailures(cfg.MaxDispatchFailures)
+	workSvc.SetMaxDAGEdges(cfg.MaxDAGEdges)
 	fx := effects.New(st)
 	fx.RegisterWebhook()
 	if err := prompts.RecordTemplateRevisions(st, time.Now().Unix()); err != nil {
@@ -273,7 +275,14 @@ func main() {
 	gw.SetWork(workSvc)
 	gw.SetEffects(fx)
 	// SSE fan-out (DESIGN §4.4b): in-memory wake-ups, DB stays authoritative.
-	gw.SetStream(stream.New(cfg.StreamMaxPerPeer, 500))
+	streamHub := stream.New(cfg.StreamMaxPerPeer, 500)
+	gw.SetStream(streamHub)
+	adminHub := stream.NewAdminHub(50)
+	gw.SetAdminStream(adminHub)
+	// Orchestration liveness + DAG unlock hooks (ADR-0009). The callback runs
+	// outside the store transaction: directed SSE wake + admin event + Muse.
+	workSvc.SetLivePeersFunc(streamHub.LivePeers)
+	workSvc.OnTaskUnblocked = gw.NotifyTaskUnblocked
 	gw.SetMuse(museSvc)
 	gw.SetMCP(mcpSrv)
 	if resSvc != nil {
@@ -343,6 +352,12 @@ func main() {
 	}()
 
 	<-ctx.Done()
+	// Graceful drain (ADR-0008): tell every held stream to reconnect (4503)
+	// before Shutdown closes the listener. The short pause lets the control
+	// frames leave the process; Shutdown then waits for the handlers.
+	streamHub.Drain(2000)
+	adminHub.Drain(2000)
+	time.Sleep(200 * time.Millisecond)
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
@@ -366,6 +381,11 @@ func (w *statusWriter) WriteHeader(code int) {
 	w.status = code
 	w.ResponseWriter.WriteHeader(code)
 }
+
+// Unwrap lets http.NewResponseController reach the real connection, so the
+// SSE per-frame write deadline survives the logging middleware. Without it
+// SetWriteDeadline would always report ErrNotSupported in production.
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func withLogging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

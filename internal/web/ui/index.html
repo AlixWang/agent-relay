@@ -214,6 +214,20 @@
           </div>
           <div class="pager" id="workPager"></div>
         </div>
+
+        <div class="panel">
+          <div class="panel-bar">
+            <div class="bar-left">
+              <b>Runs</b>
+              <span class="muted xs">DAG 聚合 · 最近 10 个</span>
+            </div>
+            <div class="bar-right">
+              <button class="btn btn-outline btn-sm" id="workRunsRefresh"><svg class="icon"><use href="#i-refresh"/></svg>刷新 Run</button>
+            </div>
+          </div>
+          <div class="panel-body" id="workRuns"><p class="muted xs">加载中…</p></div>
+          <div class="panel-body" id="runDetail" hidden></div>
+        </div>
       </section>
 
       <!-- ---------- 成员 ---------- -->
@@ -1062,6 +1076,14 @@
             </div>
             <dl class="kv" id="sysPolicy"></dl>
           </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <svg class="icon" style="color: var(--muted)"><use href="#i-activity"/></svg>
+            <div><h2>传输与编排健康</h2><p class="muted xs">/admin/health · 只读</p></div>
+          </div>
+          <dl class="kv" id="sysHealth"><dt>读取中…</dt><dd></dd></dl>
         </div>
 
         <div class="card">

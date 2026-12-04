@@ -250,7 +250,7 @@ func (s *sqliteStore) InboxMessages(limit, offset int) ([]*Message, int, error) 
 		return nil, 0, err
 	}
 	rows, err := s.db.Query(`SELECT seq,id,sender,recipient,kind,in_reply_to,root_id,requires_approval,approval_state,payload,created_at,
-		status,op,target,detail,decision,expires_at
+		status,op,target,detail,decision,expires_at,run_id,parent_task_id,depends_on_json,assignment_id,fence_epoch,delivery_gate,workspace_hint
 		FROM messages WHERE recipient='operator' ORDER BY seq DESC LIMIT ? OFFSET ?`, limit, offset)
 	if err != nil {
 		return nil, 0, err

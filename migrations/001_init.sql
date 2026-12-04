@@ -491,3 +491,81 @@ CREATE INDEX IF NOT EXISTS idx_mcp_audit_service ON mcp_audit(service_id, tool, 
 CREATE INDEX IF NOT EXISTS idx_mcp_audit_approval ON mcp_audit(approval_id, ts);
 CREATE INDEX IF NOT EXISTS idx_mcp_audit_risk_ts ON mcp_audit(risk, ts);
 CREATE INDEX IF NOT EXISTS idx_mcp_audit_service_seq ON mcp_audit(service_id, seq DESC);
+
+-- ---- Phase 2/3: Runs, task DAG and assignment generations ----------------
+-- A Run is the orchestration aggregate root. Tickets (the opening task
+-- messages) are its DAG nodes; ticket_deps are the edges. All timestamps are
+-- Unix seconds. Enum values are validated in Go, matching the repo convention
+-- (no CHECK constraints).
+CREATE TABLE IF NOT EXISTS runs (
+    id          TEXT PRIMARY KEY,
+    objective   TEXT NOT NULL DEFAULT '',
+    coordinator TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'active', -- active | completed | failed | cancelled
+    max_depth   INTEGER NOT NULL DEFAULT 4,
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    ended_at    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS ticket_deps (
+    ticket_id            INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    depends_on_ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    condition            TEXT NOT NULL DEFAULT 'succeeded', -- succeeded | settled
+    created_at           INTEGER NOT NULL,
+    PRIMARY KEY (ticket_id, depends_on_ticket_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ticket_deps_upstream ON ticket_deps(depends_on_ticket_id, ticket_id);
+
+-- Orchestration metadata on messages. delivery_gate is the delivery barrier:
+-- 'deps_waiting' and 'deps_failed' rows are invisible to VisibleTo/ScopeHead
+-- and cannot be acked until the DAG unlocks them. The index is created after
+-- the ALTER block below (old databases must gain the column first).
+ALTER TABLE messages ADD COLUMN run_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE messages ADD COLUMN parent_task_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE messages ADD COLUMN depends_on_json TEXT NOT NULL DEFAULT '';
+ALTER TABLE messages ADD COLUMN assignment_id INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN fence_epoch INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE messages ADD COLUMN delivery_gate TEXT NOT NULL DEFAULT '';
+ALTER TABLE messages ADD COLUMN workspace_hint TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_messages_run_seq ON messages(run_id, seq);
+
+-- Run/DAG/failure projection on tickets.
+ALTER TABLE tickets ADD COLUMN run_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE tickets ADD COLUMN parent_ticket_id INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tickets ADD COLUMN depth INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tickets ADD COLUMN deps_state TEXT NOT NULL DEFAULT 'ready';
+ALTER TABLE tickets ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tickets ADD COLUMN circuit_broken INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tickets ADD COLUMN reopen_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tickets ADD COLUMN workspace_hint TEXT NOT NULL DEFAULT '';
+ALTER TABLE tickets ADD COLUMN decision_gate TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE tickets ADD COLUMN decision_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE tickets ADD COLUMN decision_requested_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE tickets ADD COLUMN decision_decided_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE tickets ADD COLUMN decision_decided_at INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_tickets_run ON tickets(run_id, id);
+
+-- Assignment generations: id remains the row identity, attempt_no/fence_epoch
+-- are the monotonic generation numbers the guard compares. outcome is the
+-- idempotency guard for failure counting ('' = not yet recorded).
+ALTER TABLE ticket_assignments ADD COLUMN attempt_no INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE ticket_assignments ADD COLUMN fence_epoch INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE ticket_assignments ADD COLUMN outcome TEXT NOT NULL DEFAULT '';
+ALTER TABLE ticket_assignments ADD COLUMN lease_paused_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE ticket_assignments ADD COLUMN last_heartbeat_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE ticket_assignments ADD COLUMN start_seq INTEGER NOT NULL DEFAULT 0;
+
+-- Safe idempotent replay (ADR-0009 §8): the stored response is the complete
+-- JSON body of one successful write, scoped by authenticated actor + key.
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+    actor       TEXT NOT NULL,
+    key         TEXT NOT NULL,
+    body_hash   TEXT NOT NULL,
+    status_code INTEGER NOT NULL,
+    response    TEXT NOT NULL,
+    created_at  INTEGER NOT NULL,
+    PRIMARY KEY (actor, key)
+);
+CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency_keys(created_at);

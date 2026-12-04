@@ -923,22 +923,6 @@ func approvalAdmission(t *testing.T, err error) *ChatAdmissionError {
 	return ce
 }
 
-func waitApprovalWorkers(t *testing.T, svc *Service) {
-	t.Helper()
-	done := make(chan struct{})
-	go func() {
-		svc.approvalPolls.Wait()
-		svc.approvalConfirms.Wait()
-		svc.approvalOrphanAudits.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("approval poll/confirmation goroutines did not stop")
-	}
-}
-
 func TestChatApprovalDecisionValidationAndAuditFailClosed(t *testing.T) {
 	env := newChatTestEnv(t)
 	env.enableApprovalAccess(t)
@@ -3414,6 +3398,7 @@ func TestOrphanAuditDoesNotBlockLeaseRelease(t *testing.T) {
 	t.Cleanup(func() {
 		_, _ = env.svc.CancelChat(context.Background(), view.ChatID, "admin")
 		waitChatDone(t, env.svc, view.ChatID)
+		waitApprovalWorkers(t, env.svc)
 	})
 	waitChatStatus(t, env.svc, view.ChatID, ChatStatusWaiting)
 	waitApprovalView(t, env.svc, view.ChatID, "ap_1")

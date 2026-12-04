@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AlixWang/agent-relay/internal/agentlog"
@@ -47,23 +48,33 @@ func ReceiverRev() string { return receiverRev }
 
 // Server bundles all dependencies for HTTP handlers.
 type Server struct {
-	cfg       *config.Config
-	st        store.Store
-	auth      *auth.Service
-	guard     *guard.Guard
-	queue     *queue.Service
-	presence  *presence.Service
-	verify    *verify.Service
-	stream    *stream.Hub
-	muse      *muse.Service
-	work      *work.Service
-	effects   *effects.Worker
-	agentLogs *agentlog.Ingestor
-	resources *resources.Service
-	mcp       *mcpgateway.Server
+	cfg         *config.Config
+	st          store.Store
+	auth        *auth.Service
+	guard       *guard.Guard
+	queue       *queue.Service
+	presence    *presence.Service
+	verify      *verify.Service
+	stream      *stream.Hub
+	adminStream *stream.AdminHub
+	preAuth     *preAuthGate
+	muse        *muse.Service
+	work        *work.Service
+	effects     *effects.Worker
+	agentLogs   *agentlog.Ingestor
+	resources   *resources.Service
+	mcp         *mcpgateway.Server
 
 	adminHash []byte
 	mu        sync.Mutex
+
+	// Receipt and idempotency counters (Phase 4/5 health).
+	receiptTotal  atomic.Int64
+	receiptCodes  sync.Map // code -> *atomic.Int64
+	idemReplays   atomic.Int64
+	idemConflicts atomic.Int64
+	idemMu        sync.Mutex
+	idemLocks     map[string]*idemLock
 
 	resourceNotifyMu sync.Mutex
 	resourceNotifyAt map[string]int64
@@ -80,7 +91,9 @@ func New(cfg *config.Config, st store.Store, au *auth.Service, q *queue.Service,
 		presence: p, verify: v,
 		agentLogs:        agentlog.New(st, cfg.AgentLogRatePerMinute, cfg.AgentLogMaxRowsPerPeer),
 		serverAddr:       serverAddr,
+		preAuth:          newPreAuthGate(cfg.MaxPreAuthPerIP, cfg.MaxPreAuthFailsPerMin),
 		resourceNotifyAt: map[string]int64{},
+		idemLocks:        map[string]*idemLock{},
 	}
 }
 
@@ -88,6 +101,10 @@ func New(cfg *config.Config, st store.Store, au *auth.Service, q *queue.Service,
 // New so existing construction sites don't change signature. Nil hub
 // disables push: Publish calls become no-ops.
 func (s *Server) SetStream(h *stream.Hub) { s.stream = h }
+
+// SetAdminStream wires the operator event stream (GET /admin/events/stream).
+// Nil keeps the route at 503 and every publish a no-op.
+func (s *Server) SetAdminStream(h *stream.AdminHub) { s.adminStream = h }
 
 // SetMuse wires the optional Muse authorization/keepalive service (DESIGN
 // §4.9). Nil keeps the feature off: the admin routes answer 503 and peers get
@@ -101,13 +118,85 @@ func (s *Server) SetWork(w *work.Service) { s.work = w }
 // SetEffects wires the durable side-effect worker's health view.
 func (s *Server) SetEffects(fx *effects.Worker) { s.effects = fx }
 
-// notifyStream wakes held SSE subscribers after a newly visible message.
-// The DB stays the source of truth: subscribers re-query VisibleTo, so a
-// missed or coalesced ping can never lose a message.
-func (s *Server) notifyStream() {
+// notifyPeers wakes only the named peers (ADR-0008). A direct message must
+// not make every idle receiver re-query the database.
+func (s *Server) notifyPeers(peers ...string) {
 	if s.stream != nil {
-		s.stream.NotifyAll()
+		s.stream.NotifyPeers(peers...)
 	}
+}
+
+// notifyMessageTargets is the precise wake-up rule for a stored message:
+//
+//   - "*" wakes everyone (broadcast is genuinely for everyone);
+//   - a room wakes its members (DB error falls back to everyone: missing a
+//     wake-up is worse than an extra query);
+//   - a direct target wakes the recipient plus every open-ticket subscriber
+//     of the thread except the sender, so context subscriptions see replies
+//     without a broadcast storm.
+func (s *Server) notifyMessageTargets(to, rootID, sender string) {
+	if s.stream == nil {
+		return
+	}
+	switch {
+	case to == "*":
+		s.stream.NotifyAll()
+	case strings.HasPrefix(to, "grp_"):
+		members, err := s.st.ListRoomMembers(to)
+		if err != nil {
+			s.stream.NotifyAll()
+			return
+		}
+		peers := make([]string, 0, len(members))
+		for _, m := range members {
+			peers = append(peers, m.PeerID)
+		}
+		s.notifyPeers(peers...)
+	default:
+		targets := []string{to}
+		if rootID != "" {
+			if subs, err := s.st.SubscribedAssigneesByThread(rootID); err == nil {
+				for _, p := range subs {
+					if p != sender && p != to {
+						targets = append(targets, p)
+					}
+				}
+			}
+		}
+		s.notifyPeers(targets...)
+	}
+}
+
+// NotifyTaskUnblocked is the work service's post-commit DAG hook: wake the
+// assignee's stream, publish a console event, and optionally warm-wake Muse.
+// It is exported so cmd/agent-relay can wire it without the work package
+// importing the gateway (which would be an import cycle).
+func (s *Server) NotifyTaskUnblocked(ticketID int64, assignee, threadRoot string) {
+	s.notifyPeers(assignee)
+	s.notifyAdminEvent("ticket.updated", map[string]any{
+		"id": ticketID, "assignee": assignee, "thread": threadRoot, "deps_state": "ready",
+	})
+	if s.muse != nil && assignee != "" && assignee != "*" && assignee != "@pool" &&
+		assignee != auth.OperatorID && assignee != auth.SystemID && !strings.HasPrefix(assignee, "grp_") {
+		s.muse.MaybeWakeForTask(assignee)
+	}
+}
+
+// notifyWork pokes the ticket projector so a new message becomes a work item
+// in milliseconds instead of waiting for its 2s fallback tick.
+func (s *Server) notifyWork() {
+	if s.work != nil {
+		s.work.Notify()
+	}
+}
+
+// notifyAdminEvent publishes one operator-only console event. Assistants
+// never see this stream.
+func (s *Server) notifyAdminEvent(event string, data map[string]any) {
+	if s.adminStream == nil {
+		return
+	}
+	s.adminStream.Publish(stream.AdminEvent{Event: event, Data: data, Ts: time.Now().Unix()})
 }
 
 func (s *Server) SetGuard(g *guard.Guard) { s.guard = g }
@@ -155,6 +244,17 @@ func (s *Server) Handler(web http.Handler) http.Handler {
 	mux.HandleFunc("GET /tickets", s.handleMyTickets)
 	mux.HandleFunc("GET /tickets/{id}", s.handleMyTicket)
 	mux.HandleFunc("POST /tickets/{id}/subscriptions", s.handleMyTicketSubscription)
+	// Orchestration commands (ADR-0009): claim/renew/abandon a generation and
+	// add DAG edges. All are additive to the legacy ticket read routes.
+	mux.HandleFunc("POST /tickets/{id}/claim", s.handleMyTicketClaim)
+	mux.HandleFunc("POST /tickets/{id}/renew", s.handleMyTicketRenew)
+	mux.HandleFunc("POST /tickets/{id}/abandon", s.handleMyTicketAbandon)
+	mux.HandleFunc("POST /tickets/{id}/deps", s.handleMyTicketDeps)
+	mux.HandleFunc("POST /tickets/{id}/decision-gate", s.handleMyTicketDecisionGate)
+	mux.HandleFunc("POST /runs", s.handleCreateRun)
+	mux.HandleFunc("GET /runs", s.handleListRuns)
+	mux.HandleFunc("GET /runs/{id}", s.handleGetRun)
+	mux.HandleFunc("POST /runs/{id}/cancel", s.handleCancelRun)
 	mux.HandleFunc("POST /verify/smoke", s.handleSmoke)
 	// Prompt distribution (§8.6): peers pull worker-instruction updates
 	// here when heartbeat signals prompt_update. Authed, per-identity.
@@ -198,9 +298,19 @@ func (s *Server) Handler(web http.Handler) http.Handler {
 	mux.HandleFunc("GET /admin/stats", s.requireAdmin(s.handleAdminStats))
 	mux.HandleFunc("GET /admin/config", s.requireAdmin(s.handleAdminConfig))
 	mux.HandleFunc("GET /admin/health", s.requireAdmin(s.handleAdminHealth))
+	// Live operator event feed (ADR-0008): console-only SSE, separate hub.
+	mux.HandleFunc("GET /admin/events/stream", s.requireAdmin(s.handleAdminEventsStream))
 	mux.HandleFunc("GET /admin/tickets", s.requireAdmin(s.handleAdminTickets))
 	mux.HandleFunc("GET /admin/attention", s.requireAdmin(s.handleAdminAttention))
 	mux.HandleFunc("POST /admin/tickets/{id}/reassign", s.requireAdmin(s.handleAdminReassign))
+	mux.HandleFunc("POST /admin/tickets/{id}/abandon", s.requireAdmin(s.handleAdminTicketAbandon))
+	mux.HandleFunc("POST /admin/tickets/{id}/reopen", s.requireAdmin(s.handleAdminTicketReopen))
+	mux.HandleFunc("POST /admin/tickets/{id}/deps", s.requireAdmin(s.handleAdminTicketDeps))
+	mux.HandleFunc("POST /admin/tickets/{id}/decision-gate", s.requireAdmin(s.handleAdminTicketDecisionGate))
+	mux.HandleFunc("POST /admin/runs", s.requireAdmin(s.handleAdminCreateRun))
+	mux.HandleFunc("GET /admin/runs", s.requireAdmin(s.handleAdminListRuns))
+	mux.HandleFunc("GET /admin/runs/{id}", s.requireAdmin(s.handleAdminGetRun))
+	mux.HandleFunc("POST /admin/runs/{id}/cancel", s.requireAdmin(s.handleAdminCancelRun))
 
 	// Muse account authorization + keepalive (§4.9). Optional: all handlers
 	// answer 503 when no service is wired, so the routes stay discoverable.
@@ -280,7 +390,7 @@ func (s *Server) Handler(web http.Handler) http.Handler {
 		// API routes above take precedence).
 		mux.Handle("/", web)
 	}
-	return mux
+	return s.metricsMiddleware(s.idempotencyMiddleware(mux))
 }
 
 // ---- helpers ----
@@ -292,6 +402,12 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 }
 
 func writeErr(w http.ResponseWriter, code int, msg string) {
+	// 4xx responses use the structured receipt envelope; 5xx keeps the old
+	// compact shape (internal failures are not actionable client errors).
+	if code >= 400 && code < 500 {
+		writeReceipt(w, code, defaultReceiptCode(code), msg, nil)
+		return
+	}
 	writeJSON(w, code, map[string]any{"ok": false, "error": msg})
 }
 
@@ -335,7 +451,16 @@ func (s *Server) clientIP(r *http.Request) string {
 }
 
 // authed resolves the bearer token. Writes 401 on failure.
+//
+// The whole authentication phase runs inside the pre-auth admission gate: a
+// token flood is bounded per IP, and only a *failed* lookup is recorded in
+// the failure window. A successful request never counts.
 func (s *Server) authed(w http.ResponseWriter, r *http.Request) (*store.Peer, *store.TokenRow) {
+	ip, release, ok := s.preAuthAdmit(w, r)
+	if !ok {
+		return nil, nil
+	}
+	defer release()
 	tok := bearer(r)
 	p, t, err := s.auth.Authenticate(tok)
 	if err != nil {
@@ -344,7 +469,8 @@ func (s *Server) authed(w http.ResponseWriter, r *http.Request) (*store.Peer, *s
 		return nil, nil
 	}
 	if p == nil {
-		writeErr(w, 401, "unauthorized")
+		s.preAuth.recordFail(ip)
+		s.writeReceipt(w, 401, "unauthorized", "unauthorized", nil)
 		return nil, nil
 	}
 	s.auth.Touch(t.ID, s.clientIP(r))
@@ -354,9 +480,8 @@ func (s *Server) authed(w http.ResponseWriter, r *http.Request) (*store.Peer, *s
 // checkVersion enforces §8.5: below min_client → 426.
 func (s *Server) checkVersion(w http.ResponseWriter, p *store.Peer) bool {
 	if p.ProtocolVer < s.cfg.MinClient {
-		writeJSON(w, 426, map[string]any{
-			"ok": false, "error": "upgrade required: re-run the current onboarding prompt",
-		})
+		s.writeReceipt(w, 426, "protocol_outdated",
+			"upgrade required: re-run the current onboarding prompt", nil)
 		return false
 	}
 	return true
@@ -511,6 +636,11 @@ func capsString(raw json.RawMessage) (string, error) {
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+	ip, release, ok := s.preAuthAdmit(w, r)
+	if !ok {
+		return
+	}
+	defer release()
 	var req registerReq
 	if !s.readJSON(w, r, &req) {
 		return
@@ -519,14 +649,14 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	// token for a client that can never pass the 426 gate would only
 	// produce a confusing register-ok-then-everything-426 experience.
 	if req.ProtocolVersion < s.cfg.MinClient {
-		writeJSON(w, 426, map[string]any{
-			"ok": false, "error": "upgrade required: re-run the current onboarding prompt",
-		})
+		s.writeReceipt(w, 426, "protocol_outdated",
+			"upgrade required: re-run the current onboarding prompt", nil)
 		return
 	}
 	peer, plaintext, err := s.auth.Register(req.Code, req.ID, req.AgentType,
 		req.ProtocolVersion, capsOrDefault(req.Capabilities), time.Now().Unix())
 	if err != nil {
+		s.preAuth.recordFail(ip)
 		if re, ok := err.(*auth.RegisterError); ok {
 			writeErr(w, 400, re.Code+": "+re.Detail)
 			return
@@ -564,20 +694,29 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().Unix()
-	seq, held, rootID, err := s.queue.Send(&req, now)
+	res, err := s.queue.SendWithMeta(&req, now)
 	if err != nil {
 		s.sendRejection(w, err)
 		return
 	}
+	seq, held, rootID := res.Seq, res.Held, res.RootID
 	if held {
 		writeJSON(w, 202, map[string]any{"ok": true, "held": true, "seq": seq, "id": req.ID, "thread": rootID})
 		return
 	}
-	// A newly visible message wakes held SSE subscribers (DESIGN §4.4b).
-	// Held (202) messages are invisible until admin approve wakes them.
-	s.notifyStream()
-	if req.Kind == "" || req.Kind == "task" {
-		if s.muse != nil && req.To != "*" && req.To != auth.OperatorID && req.To != auth.SystemID && !strings.HasPrefix(req.To, "grp_") {
+	// A newly visible message wakes only its targets (ADR-0008). Held (202)
+	// messages are invisible until admin approve wakes them. The projector is
+	// poked immediately so the work item appears without waiting for its tick.
+	if res.DeliveryGate != "deps_waiting" {
+		s.notifyMessageTargets(req.To, rootID, req.From)
+	}
+	s.notifyWork()
+	s.notifyAdminEvent("message.created", map[string]any{
+		"seq": seq, "id": req.ID, "from": req.From, "to": req.To,
+		"kind": req.Kind, "thread": rootID,
+	})
+	if res.DeliveryGate != "deps_waiting" && (req.Kind == "" || req.Kind == "task") {
+		if s.muse != nil && req.To != "*" && req.To != "@pool" && req.To != auth.OperatorID && req.To != auth.SystemID && !strings.HasPrefix(req.To, "grp_") {
 			s.muse.MaybeWakeForTask(req.To)
 		}
 	}
@@ -585,36 +724,40 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	if done, _ := s.verify.CheckCompletion(peer.ID, now); done {
 		log.Printf("peer verified: %s", peer.ID)
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "seq": seq, "id": req.ID})
+	out := map[string]any{"ok": true, "seq": seq, "id": req.ID}
+	if res.DeliveryGate != "" {
+		out["delivery_gate"] = res.DeliveryGate
+	}
+	writeJSON(w, 200, out)
 }
 
 func (s *Server) sendRejection(w http.ResponseWriter, err error) {
 	if rej, ok := err.(*guard.Rejection); ok {
-		if rej.Code == "rate_limited" {
+		status := 400
+		switch rej.Code {
+		case "rate_limited":
 			retry := rej.Retry
 			if retry < 1 {
 				retry = 1
 			}
 			w.Header().Set("Retry-After", strconv.Itoa(retry))
-			writeJSON(w, 429, map[string]any{"ok": false, "error": rej.Error()})
-			return
-		}
-		// Direction/approver violations are identity misuse: 403 like the
-		// from/for/by binding checks, not a 409 content refusal.
-		if rej.Code == "permission_not_authorized" {
-			writeJSON(w, 403, map[string]any{"ok": false, "error": rej.Error()})
-			return
-		}
-		code := 400
-		switch rej.Code {
+			if rej.Data == nil {
+				rej.Data = map[string]any{"retry_after_secs": retry}
+			}
+			status = 429
+		case "permission_not_authorized":
+			status = 403
 		case "duplicate_id", "loop_fuse_tripped", "loop_guard",
 			"permission_already_decided", "permission_expired",
 			"bad_permission_ref", "permission_rate_limited", "progress_throttled",
-			"status_throttled", "status_already_terminal",
-			"ambiguous_recipient":
-			code = 409
+			"status_throttled", "status_already_terminal", "ambiguous_recipient",
+			"assignment_fenced", "circuit_broken", "delegation_depth_exceeded",
+			"cyclic_dependency", "dependency_failed", "run_not_active",
+			"dag_limit_exceeded", "waiting_deps", "not_claimable",
+			"decision_gate_pending", "decision_gate_conflict":
+			status = 409
 		}
-		writeJSON(w, code, map[string]any{"ok": false, "error": rej.Error()})
+		s.writeReceipt(w, status, rej.Code, rej.Error(), rej.Data)
 		return
 	}
 	msg := err.Error()
@@ -629,14 +772,24 @@ func (s *Server) sendRejection(w http.ResponseWriter, err error) {
 		strings.HasPrefix(msg, "progress_throttled"),
 		strings.HasPrefix(msg, "status_throttled"),
 		strings.HasPrefix(msg, "status_already_terminal"),
-		strings.HasPrefix(msg, "ambiguous_recipient"):
-		writeJSON(w, 409, map[string]any{"ok": false, "error": msg})
+		strings.HasPrefix(msg, "ambiguous_recipient"),
+		strings.HasPrefix(msg, "assignment_fenced"),
+		strings.HasPrefix(msg, "circuit_broken"),
+		strings.HasPrefix(msg, "delegation_depth_exceeded"),
+		strings.HasPrefix(msg, "cyclic_dependency"),
+		strings.HasPrefix(msg, "dependency_failed"),
+		strings.HasPrefix(msg, "run_not_active"),
+		strings.HasPrefix(msg, "dag_limit_exceeded"),
+		strings.HasPrefix(msg, "waiting_deps"),
+		strings.HasPrefix(msg, "not_claimable"):
+		code := strings.SplitN(msg, ":", 2)[0]
+		s.writeReceipt(w, 409, code, msg, nil)
 	case strings.HasPrefix(msg, "rate_limited"):
 		w.Header().Set("Retry-After", "10")
-		writeJSON(w, 429, map[string]any{"ok": false, "error": msg})
+		s.writeReceipt(w, 429, "rate_limited", msg, map[string]any{"retry_after_secs": 10})
 	default:
 		if strings.HasPrefix(msg, "bad_message") {
-			writeErr(w, 400, msg)
+			s.writeReceipt(w, 400, "bad_message", msg, nil)
 			return
 		}
 		log.Printf("send error: %v", err)
@@ -811,6 +964,15 @@ func (s *Server) handleAck(w http.ResponseWriter, r *http.Request) {
 		} else {
 			skipped = append(skipped, id)
 		}
+	}
+	if acked > 0 {
+		// Advancing the read watermark makes the next message in the scope
+		// deliverable: wake this peer so mode=scope_head pushes it now
+		// instead of on the next unrelated wake-up.
+		s.notifyPeers(peer.ID)
+		s.notifyAdminEvent("message.acked", map[string]any{
+			"by": req.By, "acked": acked, "ids": ids,
+		})
 	}
 	if done, _ := s.verify.CheckCompletion(peer.ID, now); done {
 		log.Printf("peer verified: %s", peer.ID)
@@ -1120,6 +1282,11 @@ func (s *Server) handleSmoke(w http.ResponseWriter, r *http.Request) {
 // ---- admin auth ----
 
 func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
+	ip, release, ok := s.preAuthAdmit(w, r)
+	if !ok {
+		return
+	}
+	defer release()
 	var req struct {
 		// Username is accepted but not verified: single-admin deployment.
 		// It exists so browsers offer to save the credential (the login
@@ -1135,6 +1302,7 @@ func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword(s.adminHash, []byte(req.Password)); err != nil {
+		s.preAuth.recordFail(ip)
 		writeErr(w, 401, "bad password")
 		return
 	}
@@ -1799,11 +1967,17 @@ func (s *Server) handleAdminApprove(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "approve failed")
 		return
 	}
-	// An approved message becomes visible: wake SSE subscribers (§4.4b).
-	// Rejected messages stay invisible; no wake-up needed.
+	// An approved message becomes visible: wake only its targets. Rejected
+	// messages stay invisible; only the projector/console need to know.
 	if req.Approve {
-		s.notifyStream()
+		if m, err := s.st.GetBySeq(req.Seq); err == nil && m != nil && m.DeliveryGate == "" {
+			s.notifyMessageTargets(m.Recipient, m.RootID, m.Sender)
+		}
 	}
+	s.notifyWork()
+	s.notifyAdminEvent("message.approved", map[string]any{
+		"seq": req.Seq, "approve": req.Approve,
+	})
 	action := "message.approved"
 	if !req.Approve {
 		action = "message.rejected"
@@ -2031,7 +2205,14 @@ func (s *Server) handleAdminStats(w http.ResponseWriter, r *http.Request) {
 // stay predictable across retention passes.
 func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
-		"ok": true,
+		"ok":                         true,
+		"max_delegation_depth":       s.cfg.MaxDelegationDepth,
+		"max_dispatch_failures":      s.cfg.MaxDispatchFailures,
+		"max_dag_nodes":              s.cfg.MaxDAGNodes,
+		"max_dag_edges":              s.cfg.MaxDAGEdges,
+		"stream_write_timeout_secs":  s.cfg.StreamWriteTimeoutSecs,
+		"max_pre_auth_per_ip":        s.cfg.MaxPreAuthPerIP,
+		"max_pre_auth_fails_per_min": s.cfg.MaxPreAuthFailsPerMin,
 		"retention": map[string]any{
 			"message_ttl_days":            s.cfg.MessageTTLDays,
 			"peer_prune_after_days":       s.cfg.PeerPruneAfterDays,
@@ -2041,9 +2222,13 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 			"agent_log_max_rows_per_peer": s.cfg.AgentLogMaxRowsPerPeer,
 		},
 		"guard": map[string]any{
-			"fuse_max_messages": s.cfg.FuseMaxMessages,
-			"fuse_max_age_secs": s.cfg.FuseMaxAgeSecs,
-			"rate_per_minute":   s.cfg.RatePerMinute,
+			"fuse_max_messages":     s.cfg.FuseMaxMessages,
+			"fuse_max_age_secs":     s.cfg.FuseMaxAgeSecs,
+			"rate_per_minute":       s.cfg.RatePerMinute,
+			"max_delegation_depth":  s.cfg.MaxDelegationDepth,
+			"max_dispatch_failures": s.cfg.MaxDispatchFailures,
+			"max_dag_nodes":         s.cfg.MaxDAGNodes,
+			"max_dag_edges":         s.cfg.MaxDAGEdges,
 		},
 		"resources": map[string]any{
 			"self_registration":    s.cfg.ResourceSelfRegistration,
@@ -2056,6 +2241,21 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 		"presence": map[string]any{
 			"online_timeout_secs": s.cfg.OnlineTimeoutSecs,
 			"verify_timeout_secs": s.cfg.VerifyTimeoutSecs,
+		},
+		"orchestration": map[string]any{
+			"max_delegation_depth":  s.cfg.MaxDelegationDepth,
+			"max_dispatch_failures": s.cfg.MaxDispatchFailures,
+			"max_dag_nodes":         s.cfg.MaxDAGNodes,
+			"max_dag_edges":         s.cfg.MaxDAGEdges,
+		},
+		"stream": map[string]any{
+			"write_timeout_secs": s.cfg.StreamWriteTimeoutSecs,
+			"keepalive_secs":     s.cfg.StreamKeepaliveSecs,
+			"max_per_peer":       s.cfg.StreamMaxPerPeer,
+		},
+		"pre_auth": map[string]any{
+			"max_per_ip":        s.cfg.MaxPreAuthPerIP,
+			"max_fails_per_min": s.cfg.MaxPreAuthFailsPerMin,
 		},
 		"muse": map[string]any{
 			"enabled":            s.muse != nil,

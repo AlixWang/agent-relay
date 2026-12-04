@@ -65,3 +65,30 @@ func (s *sqliteStore) GetMandate(ticketID int64) (*Mandate, error) {
 	}
 	return &m, nil
 }
+
+// ListMandatesByTickets batch-loads mandates for many tickets.
+func (s *sqliteStore) ListMandatesByTickets(ticketIDs []int64) (map[int64]*Mandate, error) {
+	out := map[int64]*Mandate{}
+	for _, chunk := range chunkIDs(ticketIDs) {
+		rows, err := s.db.Query(`SELECT ticket_id,policy_version,scope,requester,requester_kind,created_at
+			FROM mandates WHERE ticket_id IN (`+placeholders(len(chunk))+`)
+			ORDER BY ticket_id`, idArgs(chunk)...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var m Mandate
+			if err := rows.Scan(&m.TicketID, &m.PolicyVersion, &m.Scope, &m.Requester, &m.RequesterKind, &m.CreatedAt); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[m.TicketID] = &m
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}

@@ -217,6 +217,17 @@ func (e *chatTestEnv) start(t *testing.T, gw chatGateway, req ChatStartRequest) 
 	if err != nil {
 		t.Fatalf("StartChat: %v", err)
 	}
+	// Every chatTestEnv.start owns a background chat worker (and possibly
+	// approval poll/confirm/orphan-audit workers). Stop and drain them before
+	// the next test can mutate package globals or the SQLite store closes.
+	// Cleanups are LIFO: test-specific release/cancel cleanups run first, then
+	// this worker drain, then startApprovalRig restores timing globals, then
+	// newTestEnv closes SQLite.
+	t.Cleanup(func() {
+		_, _ = e.svc.CancelChat(context.Background(), v.ChatID, "test-cleanup")
+		waitChatDone(t, e.svc, v.ChatID)
+		waitApprovalWorkers(t, e.svc)
+	})
 	return v
 }
 
@@ -263,6 +274,22 @@ func waitChatDone(t *testing.T, svc *Service, id string) {
 	case <-job.done:
 	case <-time.After(5 * time.Second):
 		t.Fatalf("chat %s worker did not stop", id)
+	}
+}
+
+func waitApprovalWorkers(t *testing.T, svc *Service) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		svc.approvalPolls.Wait()
+		svc.approvalConfirms.Wait()
+		svc.approvalOrphanAudits.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("approval poll/confirmation goroutines did not stop")
 	}
 }
 
