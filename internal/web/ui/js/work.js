@@ -123,7 +123,9 @@ export async function refreshWork() {
       const offline = t.assignee_online === false ? `<span class="badge bad xs">${icon('alert', 'xs')}离线</span>` : '';
       const gateBadge = t.decision_gate && t.decision_gate !== 'none'
         ? `<span class="badge ${gate.tone} xs">${esc(gate.label)}</span>` : '';
-      const liveBadge = `<span class="badge ${live.tone} xs" title="${esc(t.liveness_reason || '')}">${esc(live.label)}</span>`;
+      const liveBadge = t.liveness
+        ? `<span class="badge ${live.tone} xs" title="${esc(t.liveness_reason || '')}">${esc(live.label)}</span>`
+        : '';
       const circuitBadge = t.circuit_broken ? `<span class="badge bad xs">${icon('alert', 'xs')}已熔断</span>` : '';
       const runBits = [];
       if (t.run_id) runBits.push(`run ${esc(t.run_id)}`);
@@ -152,8 +154,10 @@ export async function refreshWork() {
           </div>
         </td>
         <td>
-          <span class="badge ${meta.tone}">${esc(meta.label)}</span>
-          ${gateBadge}${circuitBadge}${liveBadge}
+          <div class="work-badges">
+            <span class="badge ${meta.tone}">${esc(meta.label)}</span>
+            ${gateBadge}${circuitBadge}${liveBadge}
+          </div>
         </td>
         <td>
           <div class="time-cell">
@@ -162,9 +166,11 @@ export async function refreshWork() {
           </div>
         </td>
         <td class="td-actions">
-          ${gateActions}${reopenAction}
-          <button class="btn btn-ghost btn-xs" data-view-work="${esc(t.thread_root)}">${icon('eye', 'xs')}查看线程</button>
-          <button class="btn btn-ghost btn-xs" data-view-logs="${esc(t.thread_root)}">${icon('terminal', 'xs')}日志</button>
+          <div class="work-actions">
+            ${gateActions}${reopenAction}
+            <button class="btn btn-ghost btn-xs" data-view-work="${esc(t.thread_root)}">${icon('eye', 'xs')}查看线程</button>
+            <button class="btn btn-ghost btn-xs" data-view-logs="${esc(t.thread_root)}">${icon('terminal', 'xs')}日志</button>
+          </div>
         </td>
       </tr>`;
     }).join('');
@@ -272,7 +278,7 @@ export async function refreshRuns() {
       const cancel = run.status === 'active'
         ? `<button class="btn btn-ghost btn-xs" data-run-cancel="${esc(run.id)}">${icon('x', 'xs')}取消</button>`
         : '';
-      return `<div class="member-cell" style="justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--line)">
+      return `<div class="member-cell" style="justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border-soft);overflow-wrap:anywhere">
         <span><b class="mono">${esc(run.id)}</b> <span class="muted xs">${esc(run.objective || '（无目标）')} · ${esc(run.coordinator)}</span></span>
         <span><span class="badge ${run.status === 'active' ? 'warn' : (run.status === 'failed' ? 'bad' : 'mono')} xs">${esc(run.status)}</span>
         <button class="btn btn-ghost btn-xs" data-run-view="${esc(run.id)}">${icon('eye', 'xs')}DAG</button>${cancel}</span>
